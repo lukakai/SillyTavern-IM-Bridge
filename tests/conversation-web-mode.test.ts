@@ -121,19 +121,14 @@ describe("ConversationService web prompt mode", () => {
     expect(events).toEqual(["started", "done"]);
   });
 
-  it("refreshes a stale relay page once after its HTTP 400 and retries from the backed-up chat", async () => {
+  it("does not automatically retry a transient relay failure and restores the backed-up chat", async () => {
     const webRelay = {
       execute: vi.fn()
-        .mockRejectedValueOnce(new AppError("WEB_RELAY_GENERATE_FAILED", "酒馆网页生成失败：Got response status 400", 502))
-        .mockResolvedValueOnce({ messageIndex: 2, chatId: "chat", characterAvatar: "card.png" }),
+        .mockRejectedValueOnce(new AppError("WEB_RELAY_GENERATE_FAILED", "酒馆网页生成失败：Got response status 502", 502)),
       refreshPage: vi.fn(async () => undefined),
     } as unknown as WebRelayService;
     const stClient = {
-      getGenerationSettings: vi.fn(async () => structuredClone(settings)),
-      getCharacterCard: vi.fn(async () => structuredClone(card)),
-      getChatMessages: vi.fn()
-        .mockResolvedValueOnce(structuredClone(originalChat))
-        .mockResolvedValueOnce(structuredClone(generatedChat)),
+      getChatMessages: vi.fn(async () => structuredClone(originalChat)),
       saveChat: vi.fn(async () => undefined),
     };
     const service = new ConversationService(
@@ -143,17 +138,19 @@ describe("ConversationService web prompt mode", () => {
       webRelay,
     );
 
-    const result = await service.sendMessageWithinLock({
+    await expect(service.sendMessageWithinLock({
       accountId: "account",
       avatar: "card.png",
       characterName: "角色",
       chatFile: "chat",
       text: "问题",
+    })).rejects.toMatchObject({
+      code: "WEB_RELAY_GENERATE_FAILED",
+      message: expect.stringContaining("502"),
     });
 
-    expect(webRelay.refreshPage).toHaveBeenCalledWith("account");
-    expect(webRelay.execute).toHaveBeenCalledTimes(2);
+    expect(webRelay.refreshPage).not.toHaveBeenCalled();
+    expect(webRelay.execute).toHaveBeenCalledTimes(1);
     expect(stClient.saveChat).toHaveBeenCalledWith(expect.objectContaining({ chat: originalChat }));
-    expect(result.replyText).toBe("网页完整回复");
   });
 });

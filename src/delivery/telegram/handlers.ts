@@ -42,6 +42,7 @@ import {
   renderSwipeKeyboard,
   type TelegramSwipeAction,
 } from "./swipe";
+import { decodeRetryCallback, renderRetryKeyboard } from "./retry";
 import {
   applyXuanxiangAction,
   createStoredXuanxiang,
@@ -1078,6 +1079,7 @@ async function sendConversationText(
 ): Promise<void> {
   const accountId = getAccountId(userId, deps, botCtx);
   let turnRecordId: number | null = null;
+  let generationCompleted = false;
 
   try {
     const state = deps.sessionService.requireActiveSession(accountId);
@@ -1096,6 +1098,7 @@ async function sendConversationText(
         externalRefs: {
           chatId: String(ctx.chat.id),
           ...(userMessageId ? { userMessageId } : {}),
+          retryText: text,
           botMessageIds: [],
           characterAvatar: state.activeCharacterAvatar,
           characterName: state.activeCharacterName,
@@ -1119,6 +1122,7 @@ async function sendConversationText(
         }
       },
     });
+    generationCompleted = true;
 
     const xuanxiang = createStoredXuanxiang(result.replyText);
     if (turnRecordId) {
@@ -1162,7 +1166,20 @@ async function sendConversationText(
       });
     }
     const message = error instanceof AppError || error instanceof Error ? error.message : String(error);
-    await replyText(ctx, botCtx, `生成失败：${message}`, { priority: "critical" });
+    const retryableFailure = Boolean(turnRecordId && !generationCompleted);
+    const failed = await replyText(ctx, botCtx, `生成失败：${message}`, {
+      priority: "critical",
+      reply_markup: retryableFailure && turnRecordId ? renderRetryKeyboard(turnRecordId) : undefined,
+    });
+    if (retryableFailure && turnRecordId) {
+      const turn = deps.repositories.turnRepository.getTurnRecordById(turnRecordId);
+      if (turn) {
+        deps.repositories.turnRepository.updateTurnExternalRefs(turnRecordId, {
+          ...turn.externalRefs,
+          retryMessageId: failed.message_id,
+        });
+      }
+    }
   }
 }
 
@@ -1958,6 +1975,82 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
 
     const accountId = getAccountId(userId, deps, botCtx);
     const data = ctx.callbackQuery.data;
+
+    if (data.startsWith("retry:")) {
+      const callback = decodeRetryCallback(data);
+      const callbackMessageId = ctx.callbackQuery.message?.message_id;
+      const chatId = ctx.chat?.id;
+      if (!callback || !callbackMessageId || !chatId) {
+        await ctx.answerCallbackQuery({ text: "这个重试操作已经失效" });
+        return;
+      }
+
+      const turn = deps.repositories.turnRepository.getTurnRecordById(callback.recordId);
+      const active = deps.sessionService.getActiveSession(accountId);
+      const activeSessionKey = active?.activeCharacterAvatar && active.activeChatFile
+        ? buildSessionKey(active.activeCharacterAvatar, active.activeChatFile)
+        : null;
+      const latestTurn = activeSessionKey
+        ? getLatestTelegramTurn(deps, accountId, String(chatId), active!.activeCharacterAvatar!, active!.activeChatFile!)
+        : null;
+      const retryText = typeof turn?.externalRefs.retryText === "string" ? turn.externalRefs.retryText : "";
+      const retryMessageId = Number(turn?.externalRefs.retryMessageId ?? 0);
+
+      if (
+        !turn
+        || turn.accountId !== accountId
+        || turn.channel !== "telegram"
+        || turn.status !== "failed"
+        || turn.revokedAt
+        || turn.sessionKey !== activeSessionKey
+        || String(turn.externalRefs.chatId ?? "") !== String(chatId)
+        || latestTurn?.id !== turn.id
+        || retryMessageId !== callbackMessageId
+        || !retryText.trim()
+        || Boolean(turn.externalRefs.retryConsumedAt)
+      ) {
+        await ctx.answerCallbackQuery({ text: "这个重试操作已失效，请使用当前会话最新的失败消息" });
+        return;
+      }
+
+      const operationKey = swipeOperationKey(accountId, active!.activeCharacterAvatar!, active!.activeChatFile!);
+      if (activeSwipeOperations.has(operationKey)) {
+        await ctx.answerCallbackQuery({ text: "当前回复正在处理，请稍后再点" });
+        return;
+      }
+      activeSwipeOperations.add(operationKey);
+
+      try {
+        const consumedAt = new Date().toISOString();
+        deps.repositories.turnRepository.updateTurnExternalRefs(turn.id, {
+          ...turn.externalRefs,
+          retryConsumedAt: consumedAt,
+        });
+        await ctx.answerCallbackQuery({ text: "正在重试生成" });
+        try {
+          await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+        } catch {
+          // The persisted consumed marker is authoritative even if Telegram
+          // refuses to edit an old failure message.
+        }
+
+        const originalUserMessageId = Number(turn.externalRefs.userMessageId ?? 0);
+        await sendConversationText(
+          ctx,
+          deps,
+          botCtx,
+          userId,
+          retryText,
+          `retry:${turn.id}:${ctx.callbackQuery.id}`,
+          Number.isInteger(originalUserMessageId) && originalUserMessageId > 0
+            ? originalUserMessageId
+            : null,
+        );
+      } finally {
+        activeSwipeOperations.delete(operationKey);
+      }
+      return;
+    }
 
     if (data.startsWith("wb:")) {
       if (!await requireWorldBookAdmin(ctx, deps, botCtx, accountId)) {
