@@ -11,6 +11,7 @@ import {
   requireSelfOrAdmin,
 } from "./middleware";
 import { createRateLimiter } from "./rate-limit";
+import { parseJobProof } from "../core/services/chat-reconcile";
 import { buildHealthSnapshot } from "./health";
 
 interface RequestContext { requestId: string; traceId: string }
@@ -94,6 +95,27 @@ async function streamConversation(
   }
 }
 
+function readCapabilities(value: unknown): string[] | undefined {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string").map((item) => item.slice(0, 40)).slice(0, 20)
+    : undefined;
+}
+
+function readCompletion(body: Record<string, unknown> | undefined): Partial<import("../core/services/web-relay-service").WebRelayCompletion> {
+  const input = body ?? {};
+  return {
+    messageIndex: Number.isInteger(input.messageIndex) ? Number(input.messageIndex) : null,
+    chatId: typeof input.chatId === "string" ? input.chatId.slice(0, 500) : null,
+    characterAvatar: typeof input.characterAvatar === "string" ? input.characterAvatar.slice(0, 500) : null,
+    replyHash: typeof input.replyHash === "string" ? input.replyHash.slice(0, 16) : null,
+    replyLength: Number.isInteger(input.replyLength) ? Number(input.replyLength) : null,
+    proof: parseJobProof(input.proof),
+    stopApplied: input.stopApplied === true,
+    neverStarted: input.neverStarted === true,
+    result: input.result,
+  };
+}
+
 function asyncHandler<T extends (req: Request, res: Response, next: NextFunction) => Promise<unknown>>(handler: T) {
   return (req: Request, res: Response, next: NextFunction): void => {
     handler(req, res, next).catch(next);
@@ -155,7 +177,12 @@ export function registerRoutes(router: Router, services: AppServices): void {
     const pageUrl = typeof req.body?.pageUrl === "string" ? req.body.pageUrl.slice(0, 500) : null;
     const pageInstanceId = typeof req.body?.pageInstanceId === "string" ? req.body.pageInstanceId.slice(0, 200) : null;
     const activeJobId = typeof req.body?.activeJobId === "string" ? req.body.activeJobId.slice(0, 200) : null;
-    res.json(services.webRelayService.heartbeat(accountId, { workerId, relayVersion, pageUrl, pageInstanceId }, activeJobId));
+    const capabilities = readCapabilities(req.body?.capabilities);
+    res.json(services.webRelayService.heartbeat(
+      accountId,
+      { workerId, relayVersion, pageUrl, pageInstanceId, capabilities },
+      activeJobId,
+    ));
   }));
 
   router.post("/web-relay/poll", asyncHandler(async (req, res) => {
@@ -165,9 +192,10 @@ export function registerRoutes(router: Router, services: AppServices): void {
     const pageUrl = typeof req.body?.pageUrl === "string" ? req.body.pageUrl.slice(0, 500) : null;
     const pageInstanceId = typeof req.body?.pageInstanceId === "string" ? req.body.pageInstanceId.slice(0, 200) : null;
     const waitMs = Number(req.body?.waitMs);
+    const capabilities = readCapabilities(req.body?.capabilities);
     const job = await services.webRelayService.poll(
       accountId,
-      { workerId, relayVersion, pageUrl, pageInstanceId },
+      { workerId, relayVersion, pageUrl, pageInstanceId, capabilities },
       Number.isFinite(waitMs) ? waitMs : undefined,
     );
     if (!job) {
@@ -180,12 +208,22 @@ export function registerRoutes(router: Router, services: AppServices): void {
   router.post("/web-relay/jobs/:jobId/complete", asyncHandler(async (req, res) => {
     const accountId = accountIdFromCtx(req);
     const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.slice(0, 200) : "";
-    services.webRelayService.complete(accountId, workerId, req.params.jobId, {
-      messageIndex: Number.isInteger(req.body?.messageIndex) ? Number(req.body.messageIndex) : null,
-      chatId: typeof req.body?.chatId === "string" ? req.body.chatId.slice(0, 500) : null,
-      characterAvatar: typeof req.body?.characterAvatar === "string" ? req.body.characterAvatar.slice(0, 500) : null,
-      result: req.body?.result,
-    });
+    const outcome = services.webRelayService.complete(accountId, workerId, req.params.jobId, readCompletion(req.body));
+    if (outcome === "late") {
+      res.json({ late: true });
+      return;
+    }
+    res.status(204).end();
+  }));
+
+  router.post("/web-relay/jobs/:jobId/cancelled", asyncHandler(async (req, res) => {
+    const accountId = accountIdFromCtx(req);
+    const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.slice(0, 200) : "";
+    const outcome = services.webRelayService.cancelled(accountId, workerId, req.params.jobId, readCompletion(req.body));
+    if (outcome === "late") {
+      res.json({ late: true });
+      return;
+    }
     res.status(204).end();
   }));
 
@@ -193,7 +231,14 @@ export function registerRoutes(router: Router, services: AppServices): void {
     const accountId = accountIdFromCtx(req);
     const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.slice(0, 200) : "";
     const message = typeof req.body?.message === "string" ? req.body.message : "未知错误";
-    services.webRelayService.fail(accountId, workerId, req.params.jobId, message);
+    const outcome = services.webRelayService.fail(accountId, workerId, req.params.jobId, message, {
+      settled: req.body?.settled === false ? false : true,
+      proof: parseJobProof(req.body?.proof),
+    });
+    if (outcome === "late") {
+      res.json({ late: true });
+      return;
+    }
     res.status(204).end();
   }));
 

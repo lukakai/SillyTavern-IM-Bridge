@@ -3,6 +3,7 @@ import type { TurnRecord } from "../src/core/models/index";
 import type { AppServices } from "../src/plugin/build-services";
 import { registerHandlers, type BotInstanceContext } from "../src/delivery/telegram/handlers";
 import { decodeRetryCallback, renderRetryKeyboard } from "../src/delivery/telegram/retry";
+import { GenerationRegistry } from "../src/core/services/generation-registry";
 import { buildSessionKey } from "../src/shared/utils/ids";
 
 describe("Telegram manual retry", () => {
@@ -118,11 +119,14 @@ describe("Telegram manual retry", () => {
       markRoundCompleted: vi.fn(),
     };
 
+    const generationRegistry = new GenerationRegistry();
     const deps = {
       accountConfigService: {
         isTelegramUserAllowed: vi.fn(() => true),
         linkTelegramIdentity: vi.fn(),
+        getPromptMode: vi.fn(() => "compact"),
       },
+      generationRegistry,
       sessionService: {
         getActiveSession: vi.fn(() => activeSession),
         requireActiveSession: vi.fn(() => activeSession),
@@ -162,6 +166,8 @@ describe("Telegram manual retry", () => {
 
     expect(conversationService.sendMessageStream).not.toHaveBeenCalled();
     await callbackHandler!(ctx);
+    // generation runs detached from the update loop; wait for the run to settle before asserting on it
+    await generationRegistry.whenIdle();
 
     expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "正在重试生成" });
     expect(ctx.editMessageReplyMarkup).toHaveBeenCalledWith({ reply_markup: { inline_keyboard: [] } });

@@ -584,6 +584,7 @@ export function renderHelp(): string {
     "/new - 基于当前角色新建会话",
     "/now - 查看当前会话",
     "/last - 查看最后一轮",
+    "/stop - 停止正在生成的回复（也可点进度消息上的“停止生成”）",
     "/redo - 重新生成当前回复",
     "/undo [数量] - 删除最近一轮或多轮（最多 10 轮）",
     "/revoke - 撤回上一轮（TG + ST）",

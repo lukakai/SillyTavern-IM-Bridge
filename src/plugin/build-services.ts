@@ -10,6 +10,7 @@ import { AccountConfigService } from "../core/services/account-config-service";
 import { BindCodeService } from "../core/services/bind-code-service";
 import { BotManager } from "../core/services/bot-manager";
 import { WebRelayService } from "../core/services/web-relay-service";
+import { GenerationRegistry } from "../core/services/generation-registry";
 import { RelaySupervisorClient } from "../core/services/relay-supervisor-client";
 import { WorldBookAdminService } from "../core/services/world-book-admin-service";
 import { CompressionClient } from "../infra/llm/compression-client";
@@ -47,6 +48,7 @@ export interface AppServices {
   accountConfigService: AccountConfigService;
   bindCodeService: BindCodeService;
   webRelayService: WebRelayService;
+  generationRegistry: GenerationRegistry;
   relaySupervisorClient: RelaySupervisorClient;
   worldBookAdminService: WorldBookAdminService;
   botManager: BotManager;
@@ -57,6 +59,21 @@ export interface AppServices {
 export function buildServices(): AppServices {
   const runtime = loadRuntimeContext();
   const repositories = createSqlitePersistence(runtime.databasePath);
+  // A previous process may have died mid-turn. Those records can never finish; mark them so they do not
+  // look like an in-progress or the latest verified turn (see TurnStatus).
+  try {
+    const recovered = repositories.turnRepository.recoverInterruptedTurns();
+    if (recovered > 0) {
+      console.warn(JSON.stringify({ scope: "turns", event: "recovered_interrupted", count: recovered }));
+    }
+  } catch (error) {
+    console.error(JSON.stringify({
+      scope: "turns",
+      event: "recover_interrupted_failed",
+      message: error instanceof Error ? error.message : String(error),
+    }));
+  }
+  const generationRegistry = new GenerationRegistry();
   const stClient = new StClient({
     baseUrl: runtime.stInternalBaseUrl,
     hostHeader: runtime.stHostHeader,
@@ -125,6 +142,7 @@ export function buildServices(): AppServices {
     accountConfigService,
     bindCodeService,
     webRelayService,
+    generationRegistry,
     relaySupervisorClient,
     worldBookAdminService,
     repositories,
@@ -132,6 +150,14 @@ export function buildServices(): AppServices {
   };
 
   const botManager = new BotManager({
+    beforeStartBot: (accountId) => generationRegistry.reopen(accountId),
+    beforeStopBot: async (accountId) => {
+      // Stop in-flight generations (and their relay jobs) before the polling loop goes away.
+      const unsettled = await generationRegistry.closeAccount(accountId, 20_000);
+      if (unsettled > 0) {
+        console.warn(JSON.stringify({ scope: "generation", event: "shutdown_unsettled", accountId, unsettled }));
+      }
+    },
     configRepo: repositories.accountConfigRepository,
     resolveHandle: (accountId) => repositories.accountRepository.getSTUserAccount(accountId)?.stUserHandle ?? null,
     buildRuntimeConfig: (cfg): BotRuntimeConfig => ({

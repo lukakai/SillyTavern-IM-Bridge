@@ -8,6 +8,7 @@ export const BOT_COMMANDS: BotCommand[] = [
   { command: "new", description: "新建会话" },
   { command: "now", description: "查看当前会话" },
   { command: "last", description: "查看最后一轮" },
+  { command: "stop", description: "停止当前正在生成的回复" },
   { command: "redo", description: "重新生成当前回复" },
   { command: "undo", description: "删除最后一轮（可加数量）" },
   { command: "revoke", description: "撤回上一轮(TG+ST)" },

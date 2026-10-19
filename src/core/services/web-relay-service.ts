@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import { AppError } from "../../shared/errors/app-error";
+import { WebRelayOutcomeError } from "./generation-errors";
+import type { JobProof } from "./chat-reconcile";
 
 export type WebRelayGenerationOperation = "send" | "regenerate";
 export type WebRelayControlOperation =
@@ -63,12 +65,32 @@ export interface WebRelayJob {
   expiresAt: string;
 }
 
+export type WebRelayCancelReason = "user" | "timeout";
+
 export interface WebRelayCompletion {
+  /** The relay job this completion settles (empty for a job that was cancelled before it was ever queued). */
+  jobId: string;
+  /** Job-bound ownership proof recorded by the page from its own memory; null when the page gave none. */
+  proof: JobProof | null;
   messageIndex: number | null;
   chatId: string | null;
   characterAvatar: string | null;
   result?: unknown;
+  /** FNV-1a hash / length of the assistant reply the page saw at `messageIndex` (save confirmation). */
+  replyHash: string | null;
+  replyLength: number | null;
+  /** The job ended because it was cancelled (by the user or by a timeout) and the page settled it. */
+  cancelled: boolean;
+  cancelReason: WebRelayCancelReason | null;
+  /** The page actually aborted an in-flight ST generation (as opposed to cancelling before it began). */
+  stopApplied: boolean;
+  /** The job was cancelled before any relay page claimed it, so the browser never touched ST. */
+  neverStarted: boolean;
+  /** A cancel was requested but the page had already finished; the normal completion won the race. */
+  cancelRaceLost: boolean;
 }
+
+export type WebRelayCancelStatus = "accepted" | "unsupported" | "already" | "not_found";
 
 export interface WebRelayStatus {
   online: boolean;
@@ -79,6 +101,11 @@ export interface WebRelayStatus {
   pageInstanceId: string | null;
   pendingJobs: number;
   activeJobs: number;
+  /** At least one online page advertises the "cancel" capability (relay >= 1.4.0). */
+  supportsCancel: boolean;
+  /** At least one online page can record job-bound ownership proofs (capability "job-proof"). */
+  supportsJobProof: boolean;
+  cancellingJobs: number;
 }
 
 interface WebRelayServiceOptions {
@@ -86,6 +113,8 @@ interface WebRelayServiceOptions {
   presenceTimeoutMs: number;
   leaseTimeoutMs: number;
   maxPollWaitMs: number;
+  /** How long a cancel request may wait for the page to settle before the outcome becomes uncertain. */
+  cancelGraceMs: number;
 }
 
 interface RelayPresence {
@@ -94,15 +123,26 @@ interface RelayPresence {
   relayVersion: string | null;
   pageUrl: string | null;
   pageInstanceId: string | null;
+  capabilities: string[];
+}
+
+interface JobCancelState {
+  reason: WebRelayCancelReason;
+  requestedAtMs: number;
+  graceTimer: ReturnType<typeof setTimeout>;
 }
 
 interface InternalJob {
   accountId: string;
   publicJob: WebRelayJob;
+  isGeneration: boolean;
   state: "pending" | "claimed";
   claimedBy: string | null;
   leaseUntilMs: number;
+  runTimeoutMs: number;
   timer: ReturnType<typeof setTimeout>;
+  cancel: JobCancelState | null;
+  abortCleanup: (() => void) | null;
   resolve: (completion: WebRelayCompletion) => void;
   reject: (error: Error) => void;
 }
@@ -112,13 +152,31 @@ interface RelayIdentity {
   relayVersion?: string | null;
   pageUrl?: string | null;
   pageInstanceId?: string | null;
+  capabilities?: string[] | null;
 }
+
+export interface WebRelayHeartbeatResult extends WebRelayStatus {
+  /** Jobs claimed by the calling worker that must be stopped now. */
+  cancelJobIds: string[];
+}
+
+export type WebRelayReportOutcome = "accepted" | "late";
+
+interface JobTombstone {
+  accountId: string;
+  outcome: string;
+  atMs: number;
+}
+
+const TOMBSTONE_TTL_MS = 30 * 60_000;
+const TOMBSTONE_LIMIT = 200;
 
 const DEFAULT_OPTIONS: WebRelayServiceOptions = {
   jobTimeoutMs: 900_000,
   presenceTimeoutMs: 120_000,
   leaseTimeoutMs: 120_000,
   maxPollWaitMs: 25_000,
+  cancelGraceMs: 45_000,
 };
 
 function requiredText(value: string, label: string): string {
@@ -272,8 +330,17 @@ function decodeGlobalSettingsSnapshot(value: unknown): GlobalSettingsSnapshot {
 
 /**
  * In-memory rendezvous between Telegram generations and an authenticated ST page.
- * Jobs intentionally do not survive an ST restart: callers receive an explicit error
- * and can safely retry instead of risking a duplicate generation.
+ *
+ * Job life cycle (generation jobs):
+ *   pending --claim--> claimed --complete--------------------> resolved (completed)
+ *      |                  |----cancelled (page settled)------> resolved (cancelled)
+ *      |                  |----fail (page settled)-----------> rejected, settled
+ *      |                  |----lease lost / grace expired----> rejected, UNSETTLED (uncertain)
+ *      |--cancel before claim-------------------------------> resolved (cancelled, neverStarted)
+ *
+ * Jobs intentionally do not survive an ST restart. A claimed job whose page stops answering is
+ * reported as UNSETTLED: the browser may still be generating, so callers must not restore a backup
+ * or retry. Late reports for already-finished jobs are acknowledged (idempotent) and ignored.
  */
 export class WebRelayService {
   private readonly options: WebRelayServiceOptions;
@@ -281,6 +348,8 @@ export class WebRelayService {
   private readonly jobOrderByAccount = new Map<string, string[]>();
   private readonly presenceByAccount = new Map<string, Map<string, RelayPresence>>();
   private readonly waitersByAccount = new Map<string, Set<() => void>>();
+  private readonly tombstones = new Map<string, JobTombstone>();
+  private readonly leaseSweeper: ReturnType<typeof setInterval>;
   private closed = false;
 
   public constructor(options: Partial<WebRelayServiceOptions> = {}) {
@@ -291,10 +360,21 @@ export class WebRelayService {
       presenceTimeoutMs: Math.max(1_000, options.presenceTimeoutMs ?? DEFAULT_OPTIONS.presenceTimeoutMs),
       leaseTimeoutMs: Math.max(1_000, options.leaseTimeoutMs ?? DEFAULT_OPTIONS.leaseTimeoutMs),
       maxPollWaitMs: Math.max(0, options.maxPollWaitMs ?? DEFAULT_OPTIONS.maxPollWaitMs),
+      cancelGraceMs: Math.max(50, options.cancelGraceMs ?? DEFAULT_OPTIONS.cancelGraceMs),
     };
+    // Lease expiry must not depend on someone happening to call getStatus(): a browser that dies mid-generation
+    // would otherwise leave the Telegram run hanging until the (long) job timeout.
+    this.leaseSweeper = setInterval(() => this.sweepLeases(), 1_000);
+    this.leaseSweeper.unref?.();
   }
 
-  public heartbeat(accountId: string, identity: RelayIdentity, activeJobId?: string | null): WebRelayStatus {
+  private sweepLeases(): void {
+    if (this.closed) return;
+    const now = Date.now();
+    for (const accountId of [...this.jobOrderByAccount.keys()]) this.expireStaleClaims(accountId, now);
+  }
+
+  public heartbeat(accountId: string, identity: RelayIdentity, activeJobId?: string | null): WebRelayHeartbeatResult {
     if (this.closed) throw new AppError("WEB_RELAY_CLOSED", "网页中继服务正在关闭", 503);
     const workerId = requiredText(identity.workerId, "workerId");
     const now = Date.now();
@@ -306,6 +386,11 @@ export class WebRelayService {
       relayVersion: optionalText(identity.relayVersion),
       pageUrl: optionalText(identity.pageUrl),
       pageInstanceId: optionalText(identity.pageInstanceId),
+      // A request that does not mention capabilities keeps what the worker advertised before; only an explicit
+      // list (including an empty one) replaces it. An old relay never advertises "cancel", so it stays unsupported.
+      capabilities: Array.isArray(identity.capabilities)
+        ? identity.capabilities.filter((item): item is string => typeof item === "string").slice(0, 20)
+        : (workers.get(workerId)?.capabilities ?? []),
     });
     this.presenceByAccount.set(accountId, workers);
 
@@ -316,7 +401,11 @@ export class WebRelayService {
       }
     }
 
-    return this.getStatus(accountId);
+    const status = this.getStatus(accountId);
+    const cancelJobIds = this.accountJobs(accountId)
+      .filter((job) => job.state === "claimed" && job.claimedBy === workerId && job.cancel !== null)
+      .map((job) => job.publicJob.id);
+    return { ...status, cancelJobIds };
   }
 
   public getStatus(accountId: string): WebRelayStatus {
@@ -335,6 +424,9 @@ export class WebRelayService {
       pageInstanceId: workers[0]?.pageInstanceId ?? null,
       pendingJobs: accountJobs.filter((job) => job.state === "pending").length,
       activeJobs: accountJobs.filter((job) => job.state === "claimed").length,
+      supportsCancel: workers.some((worker) => worker.capabilities.includes("cancel")),
+      supportsJobProof: workers.some((worker) => worker.capabilities.includes("job-proof")),
+      cancellingJobs: accountJobs.filter((job) => job.cancel !== null).length,
     };
   }
 
@@ -346,6 +438,8 @@ export class WebRelayService {
     chatFile: string;
     text?: string | null;
     modelOverride?: string | null;
+    /** Aborting cancels the job: pending jobs are dropped, claimed jobs are stopped in the browser. */
+    signal?: AbortSignal;
   }): Promise<WebRelayCompletion> {
     const accountId = requiredText(params.accountId, "accountId");
     const publicJob: WebRelayJob = {
@@ -359,7 +453,49 @@ export class WebRelayService {
       createdAt: "",
       expiresAt: "",
     };
-    return this.enqueue(accountId, publicJob, this.options.jobTimeoutMs);
+    if (params.signal?.aborted) {
+      return emptyCancelledCompletion("user");
+    }
+    const promise = this.enqueue(accountId, publicJob, this.options.jobTimeoutMs, true);
+    const signal = params.signal;
+    if (signal) {
+      const onAbort = (): void => { this.requestCancel(accountId, publicJob.id, "user"); };
+      signal.addEventListener("abort", onAbort, { once: true });
+      const job = this.jobs.get(publicJob.id);
+      if (job) job.abortCleanup = () => signal.removeEventListener("abort", onAbort);
+    }
+    return promise;
+  }
+
+  /**
+   * Ask for a generation job to be stopped. Never waits on the job: the page is told through its next
+   * heartbeat response and settles the job with `cancelled`.
+   */
+  public requestCancel(accountId: string, jobId: string, reason: WebRelayCancelReason): WebRelayCancelStatus {
+    const job = this.jobs.get(jobId);
+    if (!job || job.accountId !== accountId) return "not_found";
+    if (!job.isGeneration) return "unsupported";
+    if (job.cancel) return "already";
+
+    if (job.state === "pending") {
+      this.removeJob(jobId, "cancelled_pending");
+      job.resolve(emptyCancelledCompletion(reason));
+      return "accepted";
+    }
+    if (!this.workerSupportsCancel(job)) return "unsupported";
+
+    const graceTimer = setTimeout(() => this.onCancelGraceExpired(jobId), this.options.cancelGraceMs);
+    graceTimer.unref?.();
+    job.cancel = { reason, requestedAtMs: Date.now(), graceTimer };
+    return "accepted";
+  }
+
+  /** Cancel whichever generation job of this account is currently pending/claimed for the given id set. */
+  public getJobStatus(accountId: string, jobId: string): "pending" | "claimed" | "cancelling" | "gone" {
+    const job = this.jobs.get(jobId);
+    if (!job || job.accountId !== accountId) return "gone";
+    if (job.cancel) return "cancelling";
+    return job.state;
   }
 
   public async executeControl(params: {
@@ -384,7 +520,7 @@ export class WebRelayService {
       createdAt: "",
       expiresAt: "",
     };
-    const completion = await this.enqueue(accountId, publicJob, Math.min(this.options.jobTimeoutMs, 120_000));
+    const completion = await this.enqueue(accountId, publicJob, Math.min(this.options.jobTimeoutMs, 120_000), false);
     return decodeGlobalSettingsSnapshot(completion.result);
   }
 
@@ -403,7 +539,7 @@ export class WebRelayService {
       controlPayload: {},
       createdAt: "",
       expiresAt: "",
-    }, 30_000);
+    }, 30_000, false);
     void completion;
 
     const deadline = Date.now() + 60_000;
@@ -415,31 +551,34 @@ export class WebRelayService {
     throw new AppError("WEB_RELAY_REFRESH_TIMEOUT", "酒馆网页刷新后未能重新上线", 504);
   }
 
-  private enqueue(accountId: string, publicJob: WebRelayJob, timeoutMs: number): Promise<WebRelayCompletion> {
+  private enqueue(
+    accountId: string,
+    publicJob: WebRelayJob,
+    timeoutMs: number,
+    isGeneration: boolean,
+  ): Promise<WebRelayCompletion> {
     this.requireOnline(accountId);
     const now = Date.now();
     publicJob.createdAt = new Date(now).toISOString();
     publicJob.expiresAt = new Date(now + timeoutMs).toISOString();
     const id = publicJob.id;
     return new Promise<WebRelayCompletion>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.removeJob(id);
-        const isGeneration = publicJob.operation === "send" || publicJob.operation === "regenerate";
-        reject(new AppError(
-          "WEB_RELAY_TIMEOUT",
-          `${isGeneration ? "网页完整模式生成" : "酒馆全局设置操作"}超时（${Math.round(timeoutMs / 1000)} 秒）`,
-          504,
-        ));
-      }, timeoutMs);
+      // While pending the timer bounds the queue wait; it restarts from the claim (see claimNext), so a
+      // job that queued behind a long one is not charged for time the browser never spent on it.
+      const timer = setTimeout(() => this.onJobTimeout(id), timeoutMs);
       timer.unref?.();
 
       this.jobs.set(id, {
         accountId,
         publicJob,
+        isGeneration,
         state: "pending",
         claimedBy: null,
         leaseUntilMs: 0,
+        runTimeoutMs: timeoutMs,
         timer,
+        cancel: null,
+        abortCleanup: null,
         resolve,
         reject,
       });
@@ -478,35 +617,128 @@ export class WebRelayService {
     return this.claimNext(accountId, identity.workerId);
   }
 
-  public complete(accountId: string, workerId: string, jobId: string, completion: Partial<WebRelayCompletion>): void {
+  public complete(
+    accountId: string,
+    workerId: string,
+    jobId: string,
+    completion: Partial<WebRelayCompletion>,
+  ): WebRelayReportOutcome {
+    if (this.isLateReport(accountId, jobId, "complete")) return "late";
     const job = this.requireClaimedJob(accountId, workerId, jobId);
-    this.removeJob(jobId);
+    const cancelRaceLost = job.cancel !== null;
+    this.removeJob(jobId, "completed");
     job.resolve({
-      messageIndex: Number.isInteger(completion.messageIndex) ? Number(completion.messageIndex) : null,
-      chatId: optionalText(completion.chatId),
-      characterAvatar: optionalText(completion.characterAvatar),
-      ...(completion.result !== undefined ? { result: completion.result } : {}),
+      ...baseCompletion(completion, jobId),
+      cancelled: false,
+      cancelReason: null,
+      stopApplied: false,
+      neverStarted: false,
+      cancelRaceLost,
     });
+    return "accepted";
   }
 
-  public fail(accountId: string, workerId: string, jobId: string, message: string): void {
+  /** The page stopped (or never began) the job after a cancel request and now reports a settled state. */
+  public cancelled(
+    accountId: string,
+    workerId: string,
+    jobId: string,
+    completion: Partial<WebRelayCompletion>,
+  ): WebRelayReportOutcome {
+    if (this.isLateReport(accountId, jobId, "cancelled")) return "late";
     const job = this.requireClaimedJob(accountId, workerId, jobId);
-    this.removeJob(jobId);
-    const isGeneration = job.publicJob.operation === "send" || job.publicJob.operation === "regenerate";
-    job.reject(new AppError(
+    if (!job.cancel) {
+      throw new AppError("WEB_RELAY_JOB_NOT_CANCELLING", "该任务没有收到停止请求", 409);
+    }
+    const reason = job.cancel.reason;
+    this.removeJob(jobId, "cancelled");
+    job.resolve({
+      ...baseCompletion(completion, jobId),
+      cancelled: true,
+      cancelReason: reason,
+      stopApplied: completion.stopApplied === true,
+      neverStarted: completion.neverStarted === true,
+      cancelRaceLost: false,
+    });
+    return "accepted";
+  }
+
+  public fail(
+    accountId: string,
+    workerId: string,
+    jobId: string,
+    message: string,
+    options: { settled?: boolean; proof?: JobProof | null } = {},
+  ): WebRelayReportOutcome {
+    if (this.isLateReport(accountId, jobId, "fail")) return "late";
+    const job = this.requireClaimedJob(accountId, workerId, jobId);
+    const cancel = job.cancel;
+    this.removeJob(jobId, "failed");
+    const isGeneration = job.isGeneration;
+    const text = String(message || "未知错误").slice(0, 1000);
+
+    const reject = (error: WebRelayOutcomeError): void => {
+      error.jobId = jobId;
+      error.proof = options.proof ?? null;
+      job.reject(error);
+    };
+    if (options.settled === false) {
+      reject(new WebRelayOutcomeError(
+        "WEB_RELAY_UNSETTLED",
+        `网页无法确认生成状态：${text}`,
+        504,
+        false,
+        "lost",
+      ));
+      return "accepted";
+    }
+    if (cancel?.reason === "timeout") {
+      reject(new WebRelayOutcomeError(
+        "WEB_RELAY_TIMEOUT",
+        `网页完整模式生成超时（${Math.round(job.runTimeoutMs / 1000)} 秒），已停止`,
+        504,
+        true,
+        "timeout",
+      ));
+      return "accepted";
+    }
+    if (cancel?.reason === "user") {
+      job.resolve({
+        ...baseCompletion({ proof: options.proof ?? null }, jobId),
+        cancelled: true,
+        cancelReason: "user",
+        stopApplied: false,
+        neverStarted: false,
+        cancelRaceLost: false,
+      });
+      return "accepted";
+    }
+    reject(new WebRelayOutcomeError(
       isGeneration ? "WEB_RELAY_GENERATE_FAILED" : "WEB_RELAY_SETTINGS_FAILED",
-      `${isGeneration ? "酒馆网页生成" : "酒馆全局设置操作"}失败：${String(message || "未知错误").slice(0, 1000)}`,
+      `${isGeneration ? "酒馆网页生成" : "酒馆全局设置操作"}失败：${text}`,
       502,
+      true,
+      "failed",
     ));
+    return "accepted";
   }
 
   public close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const [id, job] of this.jobs) {
-      clearTimeout(job.timer);
-      job.reject(new AppError("WEB_RELAY_CLOSED", "网页中继服务已停止，请重新发送消息", 503));
-      this.jobs.delete(id);
+    clearInterval(this.leaseSweeper);
+    for (const [id, job] of [...this.jobs]) {
+      const settled = job.state === "pending";
+      this.removeJob(id, "closed");
+      job.reject(new WebRelayOutcomeError(
+        "WEB_RELAY_CLOSED",
+        settled
+          ? "网页中继服务已停止，请重新发送消息"
+          : "网页中继服务已停止，酒馆网页可能仍在生成，结果未确认",
+        503,
+        settled,
+        "closed",
+      ));
     }
     for (const waiters of this.waitersByAccount.values()) {
       for (const finish of waiters) finish();
@@ -535,6 +767,11 @@ export class WebRelayService {
     return status;
   }
 
+  private workerSupportsCancel(job: InternalJob): boolean {
+    if (!job.claimedBy) return false;
+    return this.presenceByAccount.get(job.accountId)?.get(job.claimedBy)?.capabilities.includes("cancel") === true;
+  }
+
   private claimNext(accountId: string, workerId: string): WebRelayJob | null {
     const now = Date.now();
     this.expireStaleClaims(accountId, now);
@@ -543,17 +780,65 @@ export class WebRelayService {
     job.state = "claimed";
     job.claimedBy = requiredText(workerId, "workerId");
     job.leaseUntilMs = now + this.options.leaseTimeoutMs;
+    clearTimeout(job.timer);
+    job.timer = setTimeout(() => this.onJobTimeout(job.publicJob.id), job.runTimeoutMs);
+    job.timer.unref?.();
     return { ...job.publicJob };
+  }
+
+  private onJobTimeout(jobId: string): void {
+    const job = this.jobs.get(jobId);
+    if (!job) return;
+    const seconds = Math.round(job.runTimeoutMs / 1000);
+    if (job.state === "pending") {
+      this.removeJob(jobId, "timeout_pending");
+      job.reject(new WebRelayOutcomeError(
+        "WEB_RELAY_TIMEOUT",
+        `${job.isGeneration ? "网页完整模式生成" : "酒馆全局设置操作"}在队列中等待超时（${seconds} 秒），任务未开始`,
+        504,
+        true,
+        "timeout",
+      ));
+      return;
+    }
+    if (job.isGeneration && !job.cancel && this.workerSupportsCancel(job)) {
+      // Ask the page to stop and let it settle the job; only then is the chat safe to reconcile.
+      this.requestCancel(job.accountId, jobId, "timeout");
+      return;
+    }
+    this.removeJob(jobId, "timeout_unsettled");
+    job.reject(new WebRelayOutcomeError(
+      "WEB_RELAY_TIMEOUT",
+      `${job.isGeneration ? "网页完整模式生成" : "酒馆全局设置操作"}超时（${seconds} 秒），酒馆网页可能仍在运行，结果未确认`,
+      504,
+      false,
+      "timeout",
+    ));
+  }
+
+  private onCancelGraceExpired(jobId: string): void {
+    const job = this.jobs.get(jobId);
+    if (!job?.cancel) return;
+    this.removeJob(jobId, "cancel_unsettled");
+    job.reject(new WebRelayOutcomeError(
+      "WEB_RELAY_UNSETTLED",
+      "已请求停止，但酒馆网页没有在限定时间内确认，结果未确认",
+      504,
+      false,
+      "lost",
+    ));
   }
 
   private expireStaleClaims(accountId: string, now: number): void {
     for (const job of this.accountJobs(accountId)) {
       if (job.state === "claimed" && job.leaseUntilMs <= now) {
-        this.removeJob(job.publicJob.id);
-        job.reject(new AppError(
+        this.removeJob(job.publicJob.id, "lease_lost");
+        job.reject(new WebRelayOutcomeError(
           "WEB_RELAY_DISCONNECTED",
-          "网页中继在生成过程中失去连接。为避免重复生成，任务不会自动转交给其他页面。",
+          "网页中继在生成过程中失去连接，酒馆网页可能仍在生成，结果未确认。为避免重复生成，任务不会自动转交或重试。",
           503,
+          false,
+          "lost",
         ));
       }
     }
@@ -579,14 +864,44 @@ export class WebRelayService {
     return job;
   }
 
-  private removeJob(jobId: string): void {
+  /** A report for a job that was already settled (timeout, lease loss, cancel grace) is acknowledged, not an error. */
+  private isLateReport(accountId: string, jobId: string, kind: string): boolean {
+    if (this.jobs.has(jobId)) return false;
+    const tombstone = this.tombstones.get(jobId);
+    if (!tombstone || tombstone.accountId !== accountId) return false;
+    console.warn(JSON.stringify({
+      scope: "web_relay",
+      event: "late_report",
+      jobId,
+      kind,
+      previousOutcome: tombstone.outcome,
+      ageMs: Date.now() - tombstone.atMs,
+    }));
+    return true;
+  }
+
+  private removeJob(jobId: string, outcome: string): void {
     const job = this.jobs.get(jobId);
     if (!job) return;
     clearTimeout(job.timer);
+    if (job.cancel) clearTimeout(job.cancel.graceTimer);
+    job.abortCleanup?.();
+    job.abortCleanup = null;
     this.jobs.delete(jobId);
+    this.recordTombstone(jobId, job.accountId, outcome);
     const order = this.jobOrderByAccount.get(job.accountId)?.filter((id) => id !== jobId) ?? [];
     if (order.length > 0) this.jobOrderByAccount.set(job.accountId, order);
     else this.jobOrderByAccount.delete(job.accountId);
+  }
+
+  private recordTombstone(jobId: string, accountId: string, outcome: string): void {
+    const now = Date.now();
+    this.tombstones.set(jobId, { accountId, outcome, atMs: now });
+    if (this.tombstones.size <= TOMBSTONE_LIMIT) return;
+    for (const [id, entry] of this.tombstones) {
+      if (now - entry.atMs > TOMBSTONE_TTL_MS || this.tombstones.size > TOMBSTONE_LIMIT) this.tombstones.delete(id);
+      else break;
+    }
   }
 
   private notifyPollers(accountId: string): void {
@@ -594,4 +909,37 @@ export class WebRelayService {
     if (!waiters) return;
     for (const finish of [...waiters]) finish();
   }
+}
+
+function baseCompletion(completion: Partial<WebRelayCompletion>, jobId: string): Pick<
+  WebRelayCompletion,
+  "jobId" | "proof" | "messageIndex" | "chatId" | "characterAvatar" | "replyHash" | "replyLength" | "result"
+> {
+  return {
+    jobId,
+    proof: completion.proof ?? null,
+    messageIndex: Number.isInteger(completion.messageIndex) ? Number(completion.messageIndex) : null,
+    chatId: optionalText(completion.chatId),
+    characterAvatar: optionalText(completion.characterAvatar),
+    replyHash: optionalText(completion.replyHash),
+    replyLength: Number.isInteger(completion.replyLength) ? Number(completion.replyLength) : null,
+    ...(completion.result !== undefined ? { result: completion.result } : {}),
+  };
+}
+
+function emptyCancelledCompletion(reason: WebRelayCancelReason): WebRelayCompletion {
+  return {
+    jobId: "",
+    proof: null,
+    messageIndex: null,
+    chatId: null,
+    characterAvatar: null,
+    replyHash: null,
+    replyLength: null,
+    cancelled: true,
+    cancelReason: reason,
+    stopApplied: false,
+    neverStarted: true,
+    cancelRaceLost: false,
+  };
 }

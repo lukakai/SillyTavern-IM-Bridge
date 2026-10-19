@@ -433,6 +433,41 @@ export class SqliteTurnRepository implements TurnRepository {
     return row ? parseTurnRecord(row) : null;
   }
 
+  public findTelegramSendByMessage(params: { accountId: string; chatId: string; messageId: string }): TurnRecord | null {
+    const row = this.db.prepare(`
+      SELECT id, account_id, channel, session_key, client_turn_id, request_id, trace_id, operation, status, error_message, external_refs, created_at, updated_at, revoked_at
+      FROM turn_records
+      WHERE account_id = ?
+        AND channel = 'telegram'
+        AND operation = 'telegram_send_stream'
+        AND client_turn_id = ?
+        AND json_extract(external_refs, '$.chatId') = ?
+      ORDER BY id DESC
+      LIMIT 1
+    `).get(params.accountId, params.messageId, params.chatId) as Record<string, unknown> | undefined;
+    return row ? parseTurnRecord(row) : null;
+  }
+
+  public recoverInterruptedTurns(): number {
+    const now = nowIso();
+    // A redo/swipe only re-generates a reply on a turn that was already completed: restore that state.
+    const redo = this.db.prepare(`
+      UPDATE turn_records
+      SET status = 'completed',
+          error_message = 'interrupted by bridge restart',
+          updated_at = ?
+      WHERE status = 'started' AND operation IN ('telegram_redo_stream', 'http_redo_stream')
+    `).run(now) as { changes?: number | bigint };
+    const rest = this.db.prepare(`
+      UPDATE turn_records
+      SET status = 'interrupted',
+          error_message = 'bridge restarted while this operation was running',
+          updated_at = ?
+      WHERE status = 'started'
+    `).run(now) as { changes?: number | bigint };
+    return Number(redo.changes ?? 0) + Number(rest.changes ?? 0);
+  }
+
   public getLatestActiveTurnRecord(params: {
     accountId: string;
     channel: IdentityChannel;
@@ -458,7 +493,7 @@ export class SqliteTurnRepository implements TurnRepository {
         AND channel = ?
         AND session_key = ?
         AND revoked_at IS NULL
-        AND status != 'failed'
+        AND status IN ('started', 'completed')
       ORDER BY id DESC
       LIMIT ?
     `).all(params.accountId, params.channel, params.sessionKey, scanLimit) as Record<string, unknown>[];
@@ -982,6 +1017,8 @@ export function createSqlitePersistence(databasePath: string): {
     );
     CREATE INDEX IF NOT EXISTS idx_turn_records_lookup
     ON turn_records (account_id, session_key, revoked_at, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_turn_records_client_turn
+    ON turn_records (account_id, client_turn_id);
     CREATE TABLE IF NOT EXISTS history_sync_snapshots (
       session_key TEXT PRIMARY KEY,
       avatar TEXT NOT NULL,

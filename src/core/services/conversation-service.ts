@@ -21,7 +21,20 @@ import {
 } from "./mvu-service";
 import { createXuanxiangTurnPrompt } from "./xuanxiang-service";
 import { buildEnhancedSystemPrompt } from "./enhanced-prompt-service";
-import { WebRelayService, type WebRelayGenerationOperation } from "./web-relay-service";
+import { WebRelayService, type WebRelayCompletion, type WebRelayGenerationOperation } from "./web-relay-service";
+import {
+  describeOwnershipFailure,
+  fnv1a32,
+  sameBody,
+  verifyJobOwnership,
+  type JobProof,
+} from "./chat-reconcile";
+import {
+  GenerationCancelledError,
+  GenerationEmptyReplyError,
+  GenerationUncertainError,
+  WebRelayOutcomeError,
+} from "./generation-errors";
 
 function substitutePlaceholders(input: string, characterName: string, userName: string): string {
   return input
@@ -81,6 +94,19 @@ function toOpenAiMessages(messages: ChatMessage[], settings: StGenerationSetting
           : String(message.mes)),
       };
     });
+}
+
+/**
+ * Direct modes: an empty model response is the same user-facing outcome as an empty web reply. Nothing has been saved
+ * at this point, so there is nothing to clean up and no earlier reply can ever stand in for it.
+ */
+function extractReplyOrEmpty(response: any, operation: "send" | "regenerate"): string {
+  try {
+    return extractAssistantReply(response);
+  } catch (error) {
+    if (error instanceof AppError && error.code === "GENERATE_EMPTY") throw new GenerationEmptyReplyError(operation);
+    throw error;
+  }
 }
 
 function extractAssistantReply(response: any): string {
@@ -155,15 +181,6 @@ function assertChatIntact(avatar: string, chatFile: string, chat: ChatMessage[])
   }
 }
 
-function latestAssistantMessage(chat: ChatMessage[]): { message: ChatMessage; index: number } | null {
-  for (let index = chat.length - 1; index >= 1; index -= 1) {
-    const message = chat[index];
-    if (message?.is_system || message?.is_user || typeof message?.mes !== "string" || !message.mes.trim()) continue;
-    return { message, index };
-  }
-  return null;
-}
-
 function mvuStatusFromChat(
   card: CharacterCardDetails,
   chat: ChatMessage[],
@@ -177,6 +194,10 @@ function mvuStatusFromChat(
   };
 }
 
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new GenerationCancelledError("none", "user");
+}
+
 export { assertChatIntact };
 
 export class ConversationService {
@@ -184,17 +205,22 @@ export class ConversationService {
   private readonly sessionTaskQueue: SessionTaskQueue;
   private readonly resolvePromptMode: (accountId: string) => PromptMode;
   private readonly webRelayService: WebRelayService | null;
+  private readonly saveConfirmAttempts: number;
+  private readonly saveConfirmDelayMs: number;
 
   public constructor(
     stClient: StClient,
     sessionTaskQueue: SessionTaskQueue,
     resolvePromptMode: (accountId: string) => PromptMode = () => "compact",
     webRelayService: WebRelayService | null = null,
+    options: { saveConfirmAttempts?: number; saveConfirmDelayMs?: number } = {},
   ) {
     this.stClient = stClient;
     this.sessionTaskQueue = sessionTaskQueue;
     this.resolvePromptMode = resolvePromptMode;
     this.webRelayService = webRelayService;
+    this.saveConfirmAttempts = Math.max(1, options.saveConfirmAttempts ?? 4);
+    this.saveConfirmDelayMs = Math.max(0, options.saveConfirmDelayMs ?? 600);
   }
 
   public async sendMessage(params: {
@@ -218,6 +244,7 @@ export class ConversationService {
     chatFile: string;
     text: string;
     modelOverride?: string | null;
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<SendMessageResult> {
     return this.sessionTaskQueue.runExclusive(
@@ -232,6 +259,7 @@ export class ConversationService {
     characterName: string;
     chatFile: string;
     modelOverride?: string | null;
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<SendMessageResult> {
     return this.sessionTaskQueue.runExclusive(
@@ -249,7 +277,7 @@ export class ConversationService {
     modelOverride?: string | null;
   }): Promise<SendMessageResult> {
     if (this.resolvePromptMode(params.accountId) === "web") {
-      return this.executeWebRelayWithRollback({ ...params, operation: "send" }, false);
+      return this.executeWebRelayGuarded({ ...params, operation: "send" }, true);
     }
 
     const [settings, card, chat] = await Promise.all([
@@ -320,6 +348,7 @@ export class ConversationService {
     chatFile: string;
     text: string;
     modelOverride?: string | null;
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<SendMessageResult> {
     return this.runStream({
@@ -335,6 +364,7 @@ export class ConversationService {
     chatFile: string;
     modelOverride?: string | null;
     prefetchedChat?: ChatMessage[];
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<SendMessageResult> {
     return this.runStream({
@@ -352,6 +382,7 @@ export class ConversationService {
     chatFile: string;
     modelOverride?: string | null;
     prefetchedChat: ChatMessage[];
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<GeneratedReplyCandidate> {
     return this.runStream({
@@ -372,6 +403,7 @@ export class ConversationService {
     includeUserMessage: boolean;
     persistChat?: boolean;
     prefetchedChat?: ChatMessage[];
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<GeneratedReplyCandidate> {
     const sessionKey = buildSessionKey(params.avatar, params.chatFile);
@@ -381,7 +413,7 @@ export class ConversationService {
       await params.onProgress?.({ type: "started", sessionKey });
 
       if (this.resolvePromptMode(params.accountId) === "web") {
-        const result = await this.executeWebRelayWithRollback({
+        const result = await this.executeWebRelayGuarded({
           accountId: params.accountId,
           avatar: params.avatar,
           characterName: params.characterName,
@@ -389,7 +421,8 @@ export class ConversationService {
           text: params.text,
           modelOverride: params.modelOverride,
           operation: params.includeUserMessage ? "send" : "regenerate",
-        }, params.persistChat === false);
+          signal: params.signal,
+        }, params.persistChat !== false);
 
         await params.onProgress?.({
           type: "done",
@@ -398,6 +431,8 @@ export class ConversationService {
         });
         return result;
       }
+
+      throwIfAborted(params.signal);
 
       const [settings, card, fetchedChat] = await Promise.all([
         this.stClient.getGenerationSettings(),
@@ -442,9 +477,11 @@ export class ConversationService {
         });
       }
 
+      throwIfAborted(params.signal);
       const generated = await this.stClient.generateChatReplyStream({
         settings,
         messages: openAiMessages,
+        signal: params.signal,
         onProgress: async (fullText) => {
           const delta = fullText.slice(previousText.length);
           previousText = fullText;
@@ -456,7 +493,16 @@ export class ConversationService {
         },
       });
 
-      const replyText = normalizeAssistantReply(params.characterName, extractAssistantReply(generated));
+      // A stop that arrives before anything is saved wins: nothing was written to ST in direct modes.
+      throwIfAborted(params.signal);
+      const replyText = normalizeAssistantReply(
+        params.characterName,
+        extractReplyOrEmpty(generated, params.includeUserMessage ? "send" : "regenerate"),
+      );
+      if (!replyText.trim()) {
+        // Nothing has been saved yet in direct modes, so there is nothing to clean up.
+        throw new GenerationEmptyReplyError(params.includeUserMessage ? "send" : "regenerate");
+      }
       const mvu = processMvuReply(replyText, mvuContext);
       logMvuError(mvu);
       const assistantMessage = buildAssistantMessage(params.characterName, replyText, mvu);
@@ -494,80 +540,280 @@ export class ConversationService {
     }
   }
 
-  private async executeWebRelayGeneration(params: {
-    accountId: string;
-    avatar: string;
-    characterName: string;
-    chatFile: string;
-    text?: string | null;
-    modelOverride?: string | null;
-    operation: WebRelayGenerationOperation;
-  }): Promise<GeneratedReplyCandidate> {
+  /**
+   * Run one generation through the dedicated ST browser page and reconcile the result safely.
+   *
+   * Rules (see the web-relay state machine):
+   *  - Nothing in ST is ever written, restored or adopted unless the changes are PROVEN to belong to this job:
+   *    the relay page records a job-bound proof from its own memory (baseline + final chat fingerprints and the
+   *    job id stamped into `extra` of every message it produced) and the bridge checks it against what ST saved.
+   *    A matching message shape or text is never accepted as ownership (see verifyJobOwnership).
+   *  - An unsettled job (lease lost, timeout, unacknowledged stop, relay shutdown) is never rolled back
+   *    and never adopted: the outcome is reported as uncertain.
+   *  - Cleanup removes only the proven-owned messages from the CURRENT chat (its header, metadata and every other
+   *    message stay as ST has them); it never overwrites the chat with the pre-turn backup.
+   *  - Success is only reported after the saved reply is read back and matches the page's proof and reply hash.
+   */
+  private async executeWebRelayGuarded(
+    params: {
+      accountId: string;
+      avatar: string;
+      characterName: string;
+      chatFile: string;
+      text?: string | null;
+      modelOverride?: string | null;
+      operation: WebRelayGenerationOperation;
+      signal?: AbortSignal;
+    },
+    persist: boolean,
+  ): Promise<GeneratedReplyCandidate> {
     if (!this.webRelayService) {
       throw new AppError("WEB_RELAY_UNAVAILABLE", "当前插件未初始化网页中继服务", 503);
     }
+    throwIfAborted(params.signal);
 
-    const completion = await this.webRelayService.execute(params);
+    const relayStatus = typeof this.webRelayService.getStatus === "function"
+      ? this.webRelayService.getStatus(params.accountId)
+      : null;
+    if (relayStatus?.online && !relayStatus.supportsJobProof) {
+      // Refuse before anything is written: without a proof no later restore/adopt could be trusted.
+      throw new AppError(
+        "WEB_RELAY_OUTDATED",
+        "网页中继页面版本过旧（缺少 job-proof 能力），无法证明聊天改动属于本次生成。请更新 UI 扩展并刷新网页中继后重试",
+        503,
+      );
+    }
+
+    const backupChat = await this.stClient.getChatMessages(params.avatar, params.chatFile);
+    assertChatIntact(params.avatar, params.chatFile, backupChat);
+    throwIfAborted(params.signal);
+
+    let completion: WebRelayCompletion;
+    try {
+      completion = await this.webRelayService.execute({
+        accountId: params.accountId,
+        operation: params.operation,
+        avatar: params.avatar,
+        characterName: params.characterName,
+        chatFile: params.chatFile,
+        text: params.text,
+        modelOverride: params.modelOverride,
+        signal: params.signal,
+      });
+    } catch (error) {
+      if (!(error instanceof WebRelayOutcomeError)) throw error;
+      if (!error.settled) throw new GenerationUncertainError(error.message);
+      // Settled failure: the page is idle with respect to this job; undo only what it can be proven to have added.
+      await this.reconcileSettled(params, backupChat, { jobId: error.jobId, proof: error.proof }, "uncertain");
+      throw error;
+    }
+
+    if (completion.cancelled) {
+      const reason = completion.cancelReason === "timeout" ? "timeout" : "user";
+      if (completion.neverStarted) throw new GenerationCancelledError("none", reason);
+      const outcome = await this.reconcileSettled(
+        params,
+        backupChat,
+        { jobId: completion.jobId, proof: completion.proof },
+        persist ? "keep" : "restore",
+      );
+      throw new GenerationCancelledError(
+        outcome.kept === "partial" ? "partial_reply" : "none",
+        reason,
+        outcome.partialText,
+      );
+    }
+
+    return this.confirmWebCompletion(params, backupChat, completion, persist);
+  }
+
+  private async readChatForReconcile(params: { avatar: string; chatFile: string }): Promise<ChatMessage[]> {
+    try {
+      const chat = await this.stClient.getChatMessages(params.avatar, params.chatFile);
+      assertChatIntact(params.avatar, params.chatFile, chat);
+      return chat;
+    } catch (error) {
+      throw new GenerationUncertainError(
+        `无法读取酒馆聊天记录来核对结果（${error instanceof Error ? error.message : String(error)}）`,
+      );
+    }
+  }
+
+  private async writeChat(
+    params: { avatar: string; characterName: string; chatFile: string },
+    chat: ChatMessage[],
+  ): Promise<void> {
+    try {
+      await this.stClient.saveChat({
+        avatar: params.avatar,
+        characterName: params.characterName,
+        chatFile: params.chatFile,
+        chat,
+      });
+    } catch (error) {
+      throw new GenerationUncertainError(
+        `清理本轮写入失败（${error instanceof Error ? error.message : String(error)}），请在酒馆中检查聊天记录`,
+      );
+    }
+  }
+
+  /**
+   * The CURRENT chat with this job's proven-owned messages removed. Header/metadata and all other messages are
+   * taken from the current chat. For a regeneration the reply the job replaced is put back from the backup,
+   * which is valid because the proof shows the page started from exactly that backup.
+   */
+  private withoutOwned(
+    current: ChatMessage[],
+    backupChat: ChatMessage[],
+    operation: WebRelayGenerationOperation,
+    ownedFrom: number,
+  ): ChatMessage[] {
+    const kept = current.slice(0, ownedFrom + 1);
+    if (operation === "regenerate") kept.push(structuredClone(backupChat[backupChat.length - 1]!));
+    return kept;
+  }
+
+  /**
+   * The browser has settled the job. Compare ST's chat with the backup and only touch it when every
+   * difference is proven to be this job's own work.
+   *  - onTurnComplete "keep": an owned reply exists (partial after a stop) and is kept as-is
+   *  - onTurnComplete "restore": drop the owned reply (candidate generation that is not persisted)
+   *  - onTurnComplete "uncertain": an owned reply exists after a reported failure; report instead of guessing
+   *
+   * Read-check-write: the chat is read once and the cleanup is written from that read. ST's save API has no
+   * compare-and-swap, so another tab saving in the milliseconds between this read and the write could still be
+   * overwritten. The ownership checks make that window small (the page is idle, ST's file must equal the page's
+   * last save) but it is not atomic.
+   */
+  private async reconcileSettled(
+    params: { avatar: string; characterName: string; chatFile: string; operation: WebRelayGenerationOperation },
+    backupChat: ChatMessage[],
+    owner: { jobId: string | null; proof: JobProof | null },
+    onTurnComplete: "keep" | "restore" | "uncertain",
+  ): Promise<{ kept: "none" | "partial"; partialText: string | null }> {
+    const current = await this.readChatForReconcile(params);
+    if (sameBody(backupChat, current)) {
+      return { kept: "none", partialText: null }; // nothing was written by anyone; nothing to clean up
+    }
+
+    const verdict = verifyJobOwnership({
+      backup: backupChat,
+      current,
+      operation: params.operation,
+      jobId: owner.jobId,
+      proof: owner.proof,
+    });
+    if (!verdict.ok) throw new GenerationUncertainError(describeOwnershipFailure(verdict.reason));
+
+    switch (verdict.state) {
+      case "unchanged":
+        return { kept: "none", partialText: null };
+      case "user_appended":
+      case "assistant_removed":
+      case "blank_reply":
+        // a blank assistant message is not a partial reply worth keeping: remove only what this job proved to own
+        await this.writeChat(params, this.withoutOwned(current, backupChat, params.operation, verdict.ownedFrom));
+        return { kept: "none", partialText: null };
+      case "turn_complete": {
+        if (onTurnComplete === "restore") {
+          await this.writeChat(params, this.withoutOwned(current, backupChat, params.operation, verdict.ownedFrom));
+          return { kept: "none", partialText: null };
+        }
+        if (onTurnComplete === "keep") {
+          const message = current[verdict.assistantIndex ?? -1];
+          return { kept: "partial", partialText: String(message?.mes ?? "") };
+        }
+        throw new GenerationUncertainError("酒馆报告生成失败，但聊天记录中已经存在本次生成产生的回复；未自动回滚或重试，请在酒馆中确认");
+      }
+    }
+  }
+
+  private async confirmWebCompletion(
+    params: {
+      accountId: string;
+      avatar: string;
+      characterName: string;
+      chatFile: string;
+      operation: WebRelayGenerationOperation;
+    },
+    backupChat: ChatMessage[],
+    completion: WebRelayCompletion,
+    persist: boolean,
+  ): Promise<GeneratedReplyCandidate> {
     if (completion.characterAvatar && completion.characterAvatar !== params.avatar) {
-      throw new AppError("WEB_RELAY_CHARACTER_MISMATCH", "网页中继生成后角色发生变化，已拒绝读取结果", 409);
+      throw new GenerationUncertainError("网页中继生成后角色发生变化，已拒绝读取结果");
     }
     const normalizeChatId = (value: string): string => value.replace(/\.jsonl$/i, "");
     if (completion.chatId && normalizeChatId(completion.chatId) !== normalizeChatId(params.chatFile)) {
-      throw new AppError("WEB_RELAY_CHAT_MISMATCH", "网页中继生成后会话发生变化，已拒绝读取结果", 409);
+      throw new GenerationUncertainError("网页中继生成后会话发生变化，已拒绝读取结果");
     }
 
-    const [settings, card, chat] = await Promise.all([
-      this.stClient.getGenerationSettings(),
-      this.stClient.getCharacterCard(params.avatar),
-      this.stClient.getChatMessages(params.avatar, params.chatFile),
-    ]);
-    assertChatIntact(params.avatar, params.chatFile, chat);
-    const assistant = latestAssistantMessage(chat);
-    if (!assistant) {
-      throw new AppError("WEB_RELAY_EMPTY", "网页中继完成后没有找到角色回复", 502);
-    }
-    if (completion.messageIndex !== null && completion.messageIndex + 1 !== assistant.index) {
-      throw new AppError("WEB_RELAY_MESSAGE_MISMATCH", "网页中继返回的消息位置与酒馆记录不一致", 409);
-    }
-
-    const replyText = normalizeAssistantReply(params.characterName, String(assistant.message.mes));
-    return {
-      replyText,
-      latestRecord: pickLatestDialogueRecord(params.avatar, params.chatFile, chat),
-      mvuStatus: mvuStatusFromChat(card, chat, settings.username),
-      assistantMessage: structuredClone(assistant.message),
-    };
-  }
-
-  private async executeWebRelayWithRollback(
-    params: Parameters<ConversationService["executeWebRelayGeneration"]>[0],
-    restoreAfterSuccess: boolean,
-  ): Promise<GeneratedReplyCandidate> {
-    const backupChat = await this.stClient.getChatMessages(params.avatar, params.chatFile);
-    assertChatIntact(params.avatar, params.chatFile, backupChat);
-    try {
-      const result = await this.executeWebRelayGeneration(params);
-      if (restoreAfterSuccess) {
-        await this.stClient.saveChat({
-          avatar: params.avatar,
-          characterName: params.characterName,
-          chatFile: params.chatFile,
-          chat: backupChat,
-        });
+    // The page reports completion after it saved, but only the chat file is authoritative: read it back and
+    // require the job-bound proof, the exact owned tail shape and the reply fingerprint. Only "ST's file does not
+    // match the page's last save yet" is retried (save lag); every other mismatch is final.
+    let lastProblem = "服务器尚未读到页面保存的回复";
+    for (let attempt = 1; attempt <= this.saveConfirmAttempts; attempt += 1) {
+      const chat = await this.readChatForReconcile(params);
+      const verdict = verifyJobOwnership({
+        backup: backupChat,
+        current: chat,
+        operation: params.operation,
+        jobId: completion.jobId,
+        proof: completion.proof,
+      });
+      if (!verdict.ok && verdict.reason !== "foreign_change") {
+        throw new GenerationUncertainError(describeOwnershipFailure(verdict.reason));
       }
-      return result;
-    } catch (error) {
-      try {
-        await this.stClient.saveChat({
-          avatar: params.avatar,
-          characterName: params.characterName,
-          chatFile: params.chatFile,
-          chat: backupChat,
-        });
-      } catch (restoreError) {
-        console.error("[st-im-bridge] failed to restore chat after web relay error", restoreError);
+      if (!verdict.ok) {
+        lastProblem = describeOwnershipFailure(verdict.reason);
+      } else if (verdict.state === "turn_complete" && verdict.assistantIndex !== null) {
+        const assistant = chat[verdict.assistantIndex]!;
+        const mes = String(assistant.mes ?? "");
+        if (completion.messageIndex !== null && completion.messageIndex + 1 !== verdict.assistantIndex) {
+          throw new GenerationUncertainError("网页中继返回的消息位置与酒馆记录不一致");
+        }
+        if (completion.replyHash !== null && completion.replyHash !== fnv1a32(mes)) {
+          throw new GenerationUncertainError("页面看到的回复与酒馆已保存的回复不一致");
+        }
+        const [settings, card] = await Promise.all([
+          this.stClient.getGenerationSettings(),
+          this.stClient.getCharacterCard(params.avatar),
+        ]);
+        const replyText = normalizeAssistantReply(params.characterName, mes);
+        if (!replyText.trim()) {
+          // Saved in ST and owned by this job, but nothing displayable remains after normalisation. Never answer it
+          // with an earlier reply; candidates are never persisted, so they are removed like any other candidate.
+          if (!persist) {
+            await this.writeChat(params, this.withoutOwned(chat, backupChat, params.operation, verdict.ownedFrom));
+            throw new GenerationEmptyReplyError(params.operation);
+          }
+          const tail = pickLatestDialogueRecord(params.avatar, params.chatFile, chat);
+          throw new GenerationEmptyReplyError(params.operation, tail ? { messageId: tail.messageId, turnId: tail.turnId } : null);
+        }
+        const result: GeneratedReplyCandidate = {
+          replyText,
+          latestRecord: pickLatestDialogueRecord(params.avatar, params.chatFile, chat),
+          mvuStatus: mvuStatusFromChat(card, chat, settings.username),
+          assistantMessage: structuredClone(assistant),
+        };
+        if (!persist) {
+          await this.writeChat(params, this.withoutOwned(chat, backupChat, params.operation, verdict.ownedFrom));
+        }
+        return result;
+      } else {
+        // Verified: everything that changed belongs to this job and none of it is a usable reply (a blank or
+        // whitespace-only reply, no assistant message at all, or a regeneration that changed nothing). Whatever the
+        // page reported about "the latest assistant" is irrelevant: only the job's own messages count, so an earlier
+        // reply can never become this result. Remove only what the job proved to own, then say so.
+        if (verdict.state !== "unchanged") {
+          await this.writeChat(params, this.withoutOwned(chat, backupChat, params.operation, verdict.ownedFrom));
+        }
+        throw new GenerationEmptyReplyError(params.operation);
       }
-      throw error;
+      if (attempt < this.saveConfirmAttempts && this.saveConfirmDelayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, this.saveConfirmDelayMs));
+      }
     }
+    throw new GenerationUncertainError(`网页报告已完成，但无法确认酒馆已保存：${lastProblem}`);
   }
 }

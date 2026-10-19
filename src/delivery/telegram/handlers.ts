@@ -5,6 +5,7 @@ import type {
   CharacterSummary,
   ChatSearchResult,
   ModelSummary,
+  StreamEvent,
   WorldBookEntryView,
   WorldBookSummary,
   WorldBookView,
@@ -43,6 +44,14 @@ import {
   type TelegramSwipeAction,
 } from "./swipe";
 import { decodeRetryCallback, renderRetryKeyboard } from "./retry";
+import { decodeStopCallback, renderStopKeyboard } from "./stop";
+import { TurnTailMismatchError } from "../../core/services/chat-edit-service";
+import {
+  GenerationCancelledError,
+  GenerationEmptyReplyError,
+  GenerationUncertainError,
+} from "../../core/services/generation-errors";
+import type { GenerationRun, GenerationRunMode } from "../../core/services/generation-registry";
 import {
   applyXuanxiangAction,
   createStoredXuanxiang,
@@ -872,6 +881,7 @@ function createStreamRenderer(
   xuanxiangCallbackId: number | null = null,
   swipeIndex = 0,
   swipeCount = 1,
+  progressReplyMarkup: unknown = undefined,
 ): StreamRenderer {
   const chatId = ctx.chat?.id;
   if (!chatId) {
@@ -890,6 +900,7 @@ function createStreamRenderer(
     xuanxiangCallbackId: xuanxiangCallbackId ? String(xuanxiangCallbackId) : null,
     swipeIndex,
     swipeCount,
+    progressReplyMarkup,
   });
 }
 
@@ -1068,6 +1079,133 @@ async function renderSelectedSwipe(params: {
   };
 }
 
+interface StopOutcome {
+  stopped: GenerationRun[];
+  already: GenerationRun[];
+  /** Web-mode runs the connected relay page cannot stop (relay older than 1.4.0). */
+  unsupported: GenerationRun[];
+}
+
+/**
+ * Synchronous, lock-free stop request. Scoped to the account and the Telegram chat it came from; a run id
+ * (Stop button) additionally pins one specific run. Never waits for the generation it stops.
+ */
+function requestStopForChat(
+  deps: AppServices,
+  accountId: string,
+  telegramChatId: string,
+  requestedBy: string,
+  runId?: string,
+): StopOutcome {
+  const registry = deps.generationRegistry;
+  const candidates = runId
+    ? [registry.get(runId)].filter((run): run is GenerationRun => Boolean(run))
+    : registry.listForChat(accountId, telegramChatId);
+  let relaySupportsCancel = true;
+  try {
+    relaySupportsCancel = deps.webRelayService.getStatus(accountId).supportsCancel;
+  } catch {
+    relaySupportsCancel = true;
+  }
+  const outcome: StopOutcome = { stopped: [], already: [], unsupported: [] };
+  for (const run of candidates) {
+    if (run.accountId !== accountId || run.telegramChatId !== telegramChatId) continue;
+    if (run.mode === "web" && run.state === "running" && !relaySupportsCancel) {
+      outcome.unsupported.push(run);
+      continue;
+    }
+    const result = registry.requestStop({ accountId, telegramChatId, runId: run.id, requestedBy });
+    outcome.stopped.push(...result.stopped);
+    outcome.already.push(...result.already);
+  }
+  return outcome;
+}
+
+function renderStopOutcome(outcome: StopOutcome): string {
+  if (outcome.stopped.length + outcome.already.length + outcome.unsupported.length === 0) {
+    return "当前没有正在生成的回复。";
+  }
+  const lines: string[] = [];
+  if (outcome.stopped.length > 0) {
+    lines.push(`⏹ 已请求停止 ${outcome.stopped.length} 个生成任务，结果会显示在对应的进度消息里。`);
+  }
+  if (outcome.already.length > 0) lines.push("已有停止请求正在处理，请稍候。");
+  if (outcome.unsupported.length > 0) {
+    lines.push("⚠️ 当前酒馆网页中继版本较旧，不支持停止正在进行的网页生成；该次生成会继续。请更新网页中继扩展后再试。");
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Run a long task detached from grammY's (strictly sequential) update loop so that /stop, buttons, /health
+ * and every other command stay responsive while a generation is in flight. Failures are logged, never thrown
+ * into the loop.
+ */
+function detach(label: string, task: () => Promise<void>): void {
+  void task().catch((error) => {
+    console.error(JSON.stringify({
+      scope: "telegram_run",
+      event: "detached_task_failed",
+      label,
+      message: error instanceof Error ? error.message : String(error),
+    }));
+  });
+}
+
+function runMode(deps: AppServices, accountId: string): GenerationRunMode {
+  const mode = (deps.accountConfigService as { getPromptMode?: (id: string) => string } | undefined)
+    ?.getPromptMode?.(accountId);
+  return mode === "web" ? "web" : "direct";
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof AppError || error instanceof Error ? error.message : String(error);
+}
+
+function describeStop(error: GenerationCancelledError, run: GenerationRun): string {
+  const head = run.stopRequestedBy === "shutdown"
+    ? "⏹ 机器人正在停止，本次生成已取消。"
+    : error.reason === "timeout"
+      ? "⏱ 生成超时，已停止。"
+      : "⏹ 已停止生成。";
+  if (error.kept === "partial_reply") return `${head}酒馆已保留停止前生成的部分回复（见上）。`;
+  return run.kind === "redo" || run.kind === "swipe"
+    ? `${head}原有回复保持不变。`
+    : `${head}本次没有保存任何内容，可以直接重新发送消息。`;
+}
+
+function describeUncertain(error: GenerationUncertainError): string {
+  return [
+    `⚠️ ${error.message}`,
+    "",
+    "为避免重复生成或覆盖你在酒馆里的修改，桥接不会自动回滚、采用或重试这一轮。",
+    "请先用 /last 或在酒馆页面确认这一轮是否已经保存；确认没有后再重新发送。",
+  ].join("\n");
+}
+
+/** Edit the run's progress message into a terminal state (this also removes the Stop button). */
+async function settleProgressMessage(
+  ctx: BotContext,
+  botCtx: BotInstanceContext,
+  chatId: number | undefined,
+  messageId: number | null,
+  text: string,
+): Promise<void> {
+  if (chatId && messageId) {
+    try {
+      await botCtx.sender.editText(ctx, chatId, messageId, text, { priority: "critical" });
+      return;
+    } catch {
+      // fall through to a fresh message
+    }
+  }
+  await replyText(ctx, botCtx, text, { priority: "critical" });
+}
+
 async function sendConversationText(
   ctx: BotContext,
   deps: AppServices,
@@ -1076,27 +1214,79 @@ async function sendConversationText(
   text: string,
   clientTurnId: string,
   userMessageId: number | null,
+  kind: "send" | "retry" = "send",
 ): Promise<void> {
   const accountId = getAccountId(userId, deps, botCtx);
-  let turnRecordId: number | null = null;
-  let generationCompleted = false;
+  const telegramChatId = ctx.chat?.id ? String(ctx.chat.id) : null;
+  const turns = deps.repositories.turnRepository;
 
+  let state: ReturnType<typeof deps.sessionService.requireActiveSession>;
   try {
-    const state = deps.sessionService.requireActiveSession(accountId);
-    const requestId = createRequestId();
-    const traceId = requestId;
-    if (ctx.chat?.id) {
-      turnRecordId = deps.repositories.turnRepository.createTurnRecord({
+    state = deps.sessionService.requireActiveSession(accountId);
+  } catch (error) {
+    await replyText(ctx, botCtx, `生成失败：${errorText(error)}`, { priority: "critical" });
+    return;
+  }
+  const sessionKey = buildSessionKey(state.activeCharacterAvatar!, state.activeChatFile!);
+
+  // Telegram redelivers an update that was not acknowledged (e.g. the process died mid-turn). A message that
+  // already has a turn record for this exact account + chat + message id is never run a second time; a
+  // deliberate retry or regeneration uses its own id and is unaffected.
+  if (kind === "send" && telegramChatId && userMessageId) {
+    const existing = turns.findTelegramSendByMessage({
+      accountId,
+      chatId: telegramChatId,
+      messageId: String(userMessageId),
+    });
+    if (existing) {
+      console.warn(JSON.stringify({
+        scope: "telegram_run",
+        event: "duplicate_update_ignored",
+        accountId,
+        turnRecordId: existing.id,
+        status: existing.status,
+      }));
+      if (existing.status === "interrupted") {
+        await replyText(
+          ctx,
+          botCtx,
+          "这条消息在机器人上次重启时被中断，酒馆里是否已保存结果无法确认，因此不会自动重新生成。请先用 /last 检查；确认没有后再重新发送。",
+          { priority: "critical" },
+        );
+      }
+      return;
+    }
+  }
+
+  let run: GenerationRun;
+  try {
+    run = deps.generationRegistry.begin({
+      accountId,
+      telegramChatId: telegramChatId ?? "",
+      sessionKey,
+      kind: kind === "retry" ? "retry" : "send",
+      mode: runMode(deps, accountId),
+    });
+  } catch (error) {
+    await replyText(ctx, botCtx, errorText(error), { priority: "critical" });
+    return;
+  }
+
+  let turnRecordId: number | null = null;
+  try {
+    if (telegramChatId) {
+      const requestId = createRequestId();
+      turnRecordId = turns.createTurnRecord({
         accountId,
         channel: "telegram",
-        sessionKey: buildSessionKey(state.activeCharacterAvatar!, state.activeChatFile!),
+        sessionKey,
         clientTurnId,
         requestId,
-        traceId,
+        traceId: requestId,
         operation: "telegram_send_stream",
         status: "started",
         externalRefs: {
-          chatId: String(ctx.chat.id),
+          chatId: telegramChatId,
           ...(userMessageId ? { userMessageId } : {}),
           retryText: text,
           botMessageIds: [],
@@ -1105,10 +1295,52 @@ async function sendConversationText(
           chatFile: state.activeChatFile,
         },
       });
+      run.turnRecordId = turnRecordId;
     }
+  } catch (error) {
+    deps.generationRegistry.settle(run);
+    await replyText(ctx, botCtx, `生成失败：${errorText(error)}`, { priority: "critical" });
+    return;
+  }
 
-    const placeholder = await replyText(ctx, botCtx, "已收到，正在继续当前会话。");
-    const streamRenderer = createStreamRenderer(ctx, deps, botCtx, placeholder.message_id, turnRecordId);
+  detach("send", () => executeSendRun({ ctx, deps, botCtx, run, accountId, state, text, turnRecordId, userMessageId }));
+}
+
+async function executeSendRun(params: {
+  ctx: BotContext;
+  deps: AppServices;
+  botCtx: BotInstanceContext;
+  run: GenerationRun;
+  accountId: string;
+  state: { activeCharacterAvatar: string | null; activeCharacterName: string | null; activeChatFile: string | null; activeModelOverride: string | null };
+  text: string;
+  turnRecordId: number | null;
+  userMessageId: number | null;
+}): Promise<void> {
+  const { ctx, deps, botCtx, run, accountId, state, text, turnRecordId, userMessageId } = params;
+  const turns = deps.repositories.turnRepository;
+  const chatId = ctx.chat?.id;
+  let generationCompleted = false;
+  let placeholderId: number | null = null;
+  let streamRenderer: StreamRenderer | null = null;
+
+  try {
+    const ahead = deps.generationRegistry
+      .listForSession(accountId, run.sessionKey)
+      .filter((other) => other.id !== run.id && other.startedAt <= run.startedAt).length;
+    const placeholder = await replyText(
+      ctx,
+      botCtx,
+      ahead > 0 ? `已收到，已排队（前面还有 ${ahead} 个任务）。` : "已收到，正在继续当前会话。",
+      { reply_markup: renderStopKeyboard(run.id) },
+    );
+    placeholderId = placeholder.message_id;
+    run.progressMessageId = placeholderId;
+    streamRenderer = createStreamRenderer(
+      ctx, deps, botCtx, placeholderId, turnRecordId, 0, 1, renderStopKeyboard(run.id),
+    );
+    const renderer = streamRenderer;
+
     const result = await deps.conversationService.sendMessageStream({
       accountId,
       avatar: state.activeCharacterAvatar!,
@@ -1116,9 +1348,11 @@ async function sendConversationText(
       chatFile: state.activeChatFile!,
       text,
       modelOverride: state.activeModelOverride,
+      signal: run.controller.signal,
       onProgress: async (event) => {
+        if (event.type === "started") deps.generationRegistry.markRunning(run);
         if (event.type === "delta") {
-          await streamRenderer.onProgress(event.fullText);
+          await renderer.onProgress(event.fullText);
         }
       },
     });
@@ -1126,24 +1360,21 @@ async function sendConversationText(
 
     const xuanxiang = createStoredXuanxiang(result.replyText);
     if (turnRecordId) {
-      const pendingTurn = deps.repositories.turnRepository.getTurnRecordById(turnRecordId);
+      const pendingTurn = turns.getTurnRecordById(turnRecordId);
       if (pendingTurn) {
-        deps.repositories.turnRepository.updateTurnExternalRefs(turnRecordId, {
-          ...pendingTurn.externalRefs,
-          xuanxiang,
-        });
+        turns.updateTurnExternalRefs(turnRecordId, { ...pendingTurn.externalRefs, xuanxiang });
       }
     }
-    await streamRenderer.onDone(result.replyText, result.mvuStatus);
+    await renderer.onDone(result.replyText, result.mvuStatus);
 
-    if (turnRecordId && ctx.chat?.id) {
-      deps.repositories.turnRepository.updateTurnRecord(turnRecordId, {
+    if (turnRecordId && chatId) {
+      turns.updateTurnRecord(turnRecordId, {
         status: "completed",
         errorMessage: null,
         externalRefs: {
-          chatId: String(ctx.chat.id),
+          chatId: String(chatId),
           ...(userMessageId ? { userMessageId } : {}),
-          botMessageIds: streamRenderer.getMessageIds(),
+          botMessageIds: renderer.getMessageIds(),
           characterAvatar: state.activeCharacterAvatar,
           characterName: state.activeCharacterName,
           chatFile: state.activeChatFile,
@@ -1151,34 +1382,138 @@ async function sendConversationText(
           latestTurnId: result.latestRecord?.turnId ?? null,
           xuanxiang,
           xuanxiangBySwipe: [xuanxiang],
-          xuanxiangMessageId: streamRenderer.getXuanxiangMessageId(),
+          xuanxiangMessageId: renderer.getXuanxiangMessageId(),
           swipeIndex: 0,
           swipeCount: 1,
-          swipeControlMessageId: streamRenderer.getSwipeControlMessageId(),
+          swipeControlMessageId: renderer.getSwipeControlMessageId(),
         },
       });
     }
-  } catch (error) {
-    if (turnRecordId) {
-      deps.repositories.turnRepository.updateTurnRecord(turnRecordId, {
-        status: "failed",
-        errorMessage: error instanceof Error ? error.message : String(error),
-      });
+    if (run.stopRequestedAt && run.stopRequestedBy !== "shutdown") {
+      await replyText(ctx, botCtx, "停止请求到达时回复已经生成并保存完毕，已照常保留。", { priority: "critical" });
     }
-    const message = error instanceof AppError || error instanceof Error ? error.message : String(error);
-    const retryableFailure = Boolean(turnRecordId && !generationCompleted);
-    const failed = await replyText(ctx, botCtx, `生成失败：${message}`, {
-      priority: "critical",
-      reply_markup: retryableFailure && turnRecordId ? renderRetryKeyboard(turnRecordId) : undefined,
+  } catch (error) {
+    await finishSendRunWithError({
+      ctx, deps, botCtx, run, error, placeholderId, streamRenderer, turnRecordId, state, generationCompleted,
     });
-    if (retryableFailure && turnRecordId) {
-      const turn = deps.repositories.turnRepository.getTurnRecordById(turnRecordId);
-      if (turn) {
-        deps.repositories.turnRepository.updateTurnExternalRefs(turnRecordId, {
-          ...turn.externalRefs,
-          retryMessageId: failed.message_id,
+  } finally {
+    deps.generationRegistry.settle(run);
+  }
+}
+
+async function finishSendRunWithError(params: {
+  ctx: BotContext;
+  deps: AppServices;
+  botCtx: BotInstanceContext;
+  run: GenerationRun;
+  error: unknown;
+  placeholderId: number | null;
+  streamRenderer: StreamRenderer | null;
+  turnRecordId: number | null;
+  state: { activeCharacterAvatar: string | null; activeChatFile: string | null };
+  generationCompleted: boolean;
+}): Promise<void> {
+  const { ctx, deps, botCtx, run, error, placeholderId, streamRenderer, turnRecordId, state, generationCompleted } = params;
+  const turns = deps.repositories.turnRepository;
+  const chatId = ctx.chat?.id;
+  const message = errorText(error);
+
+  if (error instanceof GenerationCancelledError) {
+    if (error.kept === "partial_reply" && error.partialText) {
+      // ST kept the partial reply, so it is a real turn. Record its fingerprint so revoke/edit can verify it.
+      let latest: { messageId: string; turnId: string | null } | null = null;
+      try {
+        const last = await deps.chatEditService.getLastTurn({
+          avatar: state.activeCharacterAvatar!,
+          chatFile: state.activeChatFile!,
+        });
+        latest = last.assistantMessage ? { messageId: last.assistantMessage.messageId, turnId: last.assistantMessage.turnId } : null;
+      } catch {
+        latest = null;
+      }
+      const xuanxiang = createStoredXuanxiang(error.partialText);
+      if (streamRenderer) {
+        await streamRenderer.onDone(error.partialText, null);
+      } else {
+        await replyLongText(ctx, botCtx, error.partialText);
+      }
+      if (turnRecordId) {
+        const pending = turns.getTurnRecordById(turnRecordId);
+        turns.updateTurnRecord(turnRecordId, {
+          status: "completed",
+          errorMessage: null,
+          externalRefs: {
+            ...(pending?.externalRefs ?? {}),
+            ...(chatId ? { chatId: String(chatId) } : {}),
+            botMessageIds: streamRenderer?.getMessageIds() ?? [],
+            latestMessageId: latest?.messageId ?? null,
+            latestTurnId: latest?.turnId ?? null,
+            stoppedPartial: true,
+            xuanxiang,
+            xuanxiangBySwipe: [xuanxiang],
+            xuanxiangMessageId: streamRenderer?.getXuanxiangMessageId() ?? null,
+            swipeIndex: 0,
+            swipeCount: 1,
+            swipeControlMessageId: streamRenderer?.getSwipeControlMessageId() ?? null,
+          },
         });
       }
+      await replyText(ctx, botCtx, describeStop(error, run), { priority: "critical" });
+      return;
+    }
+    if (turnRecordId) turns.updateTurnRecord(turnRecordId, { status: "cancelled", errorMessage: message });
+    await settleProgressMessage(ctx, botCtx, chatId, placeholderId, describeStop(error, run));
+    return;
+  }
+
+  if (error instanceof GenerationUncertainError) {
+    if (turnRecordId) turns.updateTurnRecord(turnRecordId, { status: "uncertain", errorMessage: message });
+    await settleProgressMessage(ctx, botCtx, chatId, placeholderId, describeUncertain(error));
+    return;
+  }
+
+  if (error instanceof GenerationEmptyReplyError && error.savedTail) {
+    // ST saved a reply with nothing displayable. It was NOT removed, so the turn is recorded against that NEW message
+    // (never against an earlier reply) and the user is told plainly that there is nothing to show.
+    if (turnRecordId) {
+      const pending = turns.getTurnRecordById(turnRecordId);
+      turns.updateTurnRecord(turnRecordId, {
+        status: "completed",
+        errorMessage: null,
+        externalRefs: {
+          ...(pending?.externalRefs ?? {}),
+          ...(chatId ? { chatId: String(chatId) } : {}),
+          botMessageIds: [],
+          latestMessageId: error.savedTail.messageId,
+          latestTurnId: error.savedTail.turnId,
+          emptyReply: true,
+        },
+      });
+    }
+    await settleProgressMessage(ctx, botCtx, chatId, placeholderId, `⚠️ ${error.message}`);
+    return;
+  }
+
+  // A cleaned-up empty result is a settled failure: the chat is back to its pre-turn state, so a retry is safe.
+  const failureText = error instanceof GenerationEmptyReplyError ? `⚠️ ${message}` : `生成失败：${message}`;
+  if (turnRecordId) turns.updateTurnRecord(turnRecordId, { status: "failed", errorMessage: message });
+  const retryableFailure = Boolean(turnRecordId && !generationCompleted);
+  const failed = await replyText(ctx, botCtx, failureText, {
+    priority: "critical",
+    reply_markup: retryableFailure && turnRecordId ? renderRetryKeyboard(turnRecordId) : undefined,
+  });
+  if (placeholderId && chatId) {
+    // The progress message still shows a Stop button; replace it so it cannot be pressed on a dead run.
+    try {
+      await botCtx.sender.editText(ctx, chatId, placeholderId, "生成未完成。", { priority: "critical" });
+    } catch {
+      // best effort
+    }
+  }
+  if (retryableFailure && turnRecordId) {
+    const turn = turns.getTurnRecordById(turnRecordId);
+    if (turn) {
+      turns.updateTurnExternalRefs(turnRecordId, { ...turn.externalRefs, retryMessageId: failed.message_id });
     }
   }
 }
@@ -1662,6 +1997,11 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       return;
     }
 
+    if (deps.generationRegistry.hasActive(accountId, buildSessionKey(state.activeCharacterAvatar!, state.activeChatFile!))) {
+      await replyText(ctx, botCtx, "当前有生成任务正在进行，请先 /stop 或等待完成后再删除。", { priority: "critical" });
+      return;
+    }
+
     const targetTurns = state.chatId
       ? getLatestTelegramTurns(
         deps,
@@ -1695,7 +2035,15 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         count,
       });
 
-      for (const targetTurn of targetTurns) {
+      // /undo deletes whatever the last N ST turns are. Only bridge records whose recorded tail was actually
+      // among the deleted messages are marked revoked, so a record is never marked for content it did not own.
+      const removedAssistantIds = new Set(
+        result.removed
+          .map((details) => details.assistantMessage?.messageId)
+          .filter((id): id is string => Boolean(id)),
+      );
+      const revokedTargets = targetTurns.filter((turn) => removedAssistantIds.has(String(turn.externalRefs.latestMessageId ?? "")));
+      for (const targetTurn of revokedTargets) {
         deps.repositories.turnRepository.markTurnRevoked(targetTurn.id);
       }
       deps.repositories.turnRepository.updateTurnRecord(turnRecordId, {
@@ -1704,7 +2052,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         externalRefs: {
           ...(state.chatId ? { chatId: state.chatId } : {}),
           removedCount: result.removed.length,
-          revokedTurnRecordIds: targetTurns.map((turn) => turn.id),
+          revokedTurnRecordIds: revokedTargets.map((turn) => turn.id),
           removedTurns: result.removed.map((details) => ({
             userMessageId: details.userMessage?.messageId ?? null,
             assistantMessageId: details.assistantMessage?.messageId ?? null,
@@ -1715,6 +2063,13 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       });
 
       await replyLongText(ctx, botCtx, renderUndoResults(result.removed));
+      if (targetTurns.length > revokedTargets.length) {
+        await replyText(
+          ctx,
+          botCtx,
+          "提示：被删除的内容里有与桥接记录不对应的轮次（可能来自酒馆网页或其他设备），对应的 Telegram 消息和记录没有被标记为已撤回。",
+        );
+      }
     } catch (error) {
       deps.repositories.turnRepository.updateTurnRecord(turnRecordId, {
         status: "failed",
@@ -1723,6 +2078,16 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       const message = error instanceof Error ? error.message : String(error);
       await replyText(ctx, botCtx, `删除失败：${message}`, { priority: "critical" });
     }
+  });
+
+  bot.command("stop", async (ctx) => {
+    const userId = await requireAuthorized(ctx, deps, botCtx);
+    if (!userId) return;
+    const accountId = getAccountId(userId, deps, botCtx);
+    const telegramChatId = ctx.chat?.id ? String(ctx.chat.id) : null;
+    if (!telegramChatId) return;
+    const outcome = requestStopForChat(deps, accountId, telegramChatId, userId);
+    await replyText(ctx, botCtx, renderStopOutcome(outcome), { priority: "critical" });
   });
 
   bot.command("redo", async (ctx) => {
@@ -1742,108 +2107,150 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       ? getLatestTelegramTurn(deps, accountId, state.chatId, state.activeCharacterAvatar!, state.activeChatFile!)
       : null;
     const operationKey = swipeOperationKey(accountId, state.activeCharacterAvatar!, state.activeChatFile!);
-    if (activeSwipeOperations.has(operationKey)) {
-      await replyText(ctx, botCtx, "当前回复正在处理，请完成后再试。", { priority: "critical" });
+    if (
+      activeSwipeOperations.has(operationKey)
+      || deps.generationRegistry.hasActive(accountId, buildSessionKey(state.activeCharacterAvatar!, state.activeChatFile!))
+    ) {
+      await replyText(ctx, botCtx, "当前回复正在处理，请完成后再试，或先 /stop。", { priority: "critical" });
       return;
     }
     activeSwipeOperations.add(operationKey);
 
-    const requestId = createRequestId();
-    const traceId = requestId;
-    const progressChatId = ctx.chat?.id ?? null;
-    let progress: StreamRenderer | null = null;
-
+    let run: GenerationRun;
     try {
-      if (!latestTurn || !ctx.chat?.id) {
-        const placeholder = await replyText(ctx, botCtx, "正在重新生成回复…");
-        progress = createStreamRenderer(ctx, deps, botCtx, placeholder.message_id);
-        const result = await deps.chatEditService.regenerateLastReply({
+      run = deps.generationRegistry.begin({
+        accountId,
+        telegramChatId: String(ctx.chat?.id ?? ""),
+        sessionKey: buildSessionKey(state.activeCharacterAvatar!, state.activeChatFile!),
+        kind: "redo",
+        mode: runMode(deps, accountId),
+        turnRecordId: latestTurn?.id ?? null,
+      });
+    } catch (error) {
+      activeSwipeOperations.delete(operationKey);
+      await replyText(ctx, botCtx, errorText(error), { priority: "critical" });
+      return;
+    }
+
+    detach("redo", async () => {
+      const requestId = createRequestId();
+      const traceId = requestId;
+      const progressChatId = ctx.chat?.id ?? null;
+      let progress: StreamRenderer | null = null;
+      const stopKeyboard = renderStopKeyboard(run.id);
+      const forward = async (event: StreamEvent): Promise<void> => {
+        if (event.type === "started") deps.generationRegistry.markRunning(run);
+        if (event.type === "delta" && progress) await progress.onProgress(event.fullText);
+      };
+
+      try {
+        if (!latestTurn || !ctx.chat?.id) {
+          const placeholder = await replyText(ctx, botCtx, "正在重新生成回复…", { reply_markup: stopKeyboard });
+          run.progressMessageId = placeholder.message_id;
+          progress = createStreamRenderer(ctx, deps, botCtx, placeholder.message_id, null, 0, 1, stopKeyboard);
+          const result = await deps.chatEditService.regenerateLastReply({
+            accountId,
+            avatar: state.activeCharacterAvatar!,
+            characterName: state.activeCharacterName!,
+            chatFile: state.activeChatFile!,
+            modelOverride: state.activeModelOverride,
+            signal: run.controller.signal,
+            onProgress: forward,
+          });
+          await progress.onDone(result.replyText, result.mvuStatus);
+          return;
+        }
+
+        deps.repositories.turnRepository.updateTurnRecord(latestTurn.id, {
+          requestId,
+          traceId,
+          operation: "telegram_redo_stream",
+          status: "started",
+          errorMessage: null,
+        });
+        const placeholder = await replyText(ctx, botCtx, "正在重新生成当前回复…", {
+          priority: "critical",
+          reply_markup: stopKeyboard,
+        });
+        run.progressMessageId = placeholder.message_id;
+        progress = createStreamRenderer(ctx, deps, botCtx, placeholder.message_id, null, 0, 1, stopKeyboard);
+        const result = await deps.chatEditService.replaceLastReplySwipe({
           accountId,
           avatar: state.activeCharacterAvatar!,
           characterName: state.activeCharacterName!,
           chatFile: state.activeChatFile!,
           modelOverride: state.activeModelOverride,
-          onProgress: async (event) => {
-            if (event.type === "delta") await progress!.onProgress(event.fullText);
-          },
+          signal: run.controller.signal,
+          onProgress: forward,
         });
-        await progress.onDone(result.replyText, result.mvuStatus);
-        return;
-      }
-
-      deps.repositories.turnRepository.updateTurnRecord(latestTurn.id, {
-        requestId,
-        traceId,
-        operation: "telegram_redo_stream",
-        status: "started",
-        errorMessage: null,
-      });
-      const placeholder = await replyText(ctx, botCtx, "正在重新生成当前回复…", { priority: "critical" });
-      progress = createStreamRenderer(ctx, deps, botCtx, placeholder.message_id);
-      const result = await deps.chatEditService.replaceLastReplySwipe({
-        accountId,
-        avatar: state.activeCharacterAvatar!,
-        characterName: state.activeCharacterName!,
-        chatFile: state.activeChatFile!,
-        modelOverride: state.activeModelOverride,
-        onProgress: async (event) => {
-          if (event.type === "delta") await progress!.onProgress(event.fullText);
-        },
-      });
-      await deleteMessagesBestEffort(ctx, botCtx, ctx.chat.id, progress.getMessageIds());
-      const oldIndex = Number(latestTurn.externalRefs.swipeIndex ?? 0);
-      const bySwipe = storedXuanxiangBySwipe(latestTurn.externalRefs, oldIndex, result.swipeCount);
-      const xuanxiang = createStoredXuanxiang(result.replyText);
-      bySwipe[result.swipeIndex] = xuanxiang;
-      const display = await renderSelectedSwipe({
-        ctx,
-        botCtx,
-        chatId: ctx.chat.id,
-        recordId: latestTurn.id,
-        existingMessageIds: numericMessageIds(latestTurn.externalRefs.botMessageIds),
-        replyText: result.replyText,
-        mvuStatus: result.mvuStatus,
-        swipeIndex: result.swipeIndex,
-        swipeCount: result.swipeCount,
-        xuanxiang,
-      });
-      deps.repositories.turnRepository.updateTurnRecord(latestTurn.id, {
-        requestId,
-        traceId,
-        operation: "telegram_redo_stream",
-        status: "completed",
-        errorMessage: null,
-        externalRefs: {
-          ...latestTurn.externalRefs,
-          botMessageIds: display.messageIds,
-          latestMessageId: result.latestRecord?.messageId ?? null,
-          latestTurnId: result.latestRecord?.turnId ?? null,
+        await deleteMessagesBestEffort(ctx, botCtx, ctx.chat.id, progress.getMessageIds());
+        const oldIndex = Number(latestTurn.externalRefs.swipeIndex ?? 0);
+        const bySwipe = storedXuanxiangBySwipe(latestTurn.externalRefs, oldIndex, result.swipeCount);
+        const xuanxiang = createStoredXuanxiang(result.replyText);
+        bySwipe[result.swipeIndex] = xuanxiang;
+        const display = await renderSelectedSwipe({
+          ctx,
+          botCtx,
+          chatId: ctx.chat.id,
+          recordId: latestTurn.id,
+          existingMessageIds: numericMessageIds(latestTurn.externalRefs.botMessageIds),
+          replyText: result.replyText,
+          mvuStatus: result.mvuStatus,
           swipeIndex: result.swipeIndex,
           swipeCount: result.swipeCount,
-          swipeControlMessageId: display.swipeControlMessageId,
           xuanxiang,
-          xuanxiangBySwipe: bySwipe,
-          xuanxiangMessageId: display.xuanxiangMessageId,
-        },
-      });
-    } catch (error) {
-      if (progress && progressChatId) {
-        await deleteMessagesBestEffort(ctx, botCtx, progressChatId, progress.getMessageIds());
-      }
-      if (latestTurn) {
+        });
         deps.repositories.turnRepository.updateTurnRecord(latestTurn.id, {
           requestId,
           traceId,
           operation: "telegram_redo_stream",
           status: "completed",
-          errorMessage: error instanceof Error ? error.message : String(error),
+          errorMessage: null,
+          externalRefs: {
+            ...latestTurn.externalRefs,
+            botMessageIds: display.messageIds,
+            latestMessageId: result.latestRecord?.messageId ?? null,
+            latestTurnId: result.latestRecord?.turnId ?? null,
+            swipeIndex: result.swipeIndex,
+            swipeCount: result.swipeCount,
+            swipeControlMessageId: display.swipeControlMessageId,
+            xuanxiang,
+            xuanxiangBySwipe: bySwipe,
+            xuanxiangMessageId: display.xuanxiangMessageId,
+          },
         });
+      } catch (error) {
+        if (progress && progressChatId) {
+          await deleteMessagesBestEffort(ctx, botCtx, progressChatId, progress.getMessageIds());
+        }
+        const message = errorText(error);
+        const uncertain = error instanceof GenerationUncertainError;
+        if (latestTurn) {
+          // The earlier reply of this turn is still what the record describes unless the outcome is uncertain.
+          deps.repositories.turnRepository.updateTurnRecord(latestTurn.id, {
+            requestId,
+            traceId,
+            operation: "telegram_redo_stream",
+            status: uncertain ? "uncertain" : "completed",
+            errorMessage: message,
+          });
+        }
+        if (error instanceof GenerationCancelledError) {
+          if (error.kept === "partial_reply" && error.partialText) await replyLongText(ctx, botCtx, error.partialText);
+          await replyText(ctx, botCtx, describeStop(error, run), { priority: "critical" });
+        } else if (error instanceof GenerationUncertainError) {
+          await replyText(ctx, botCtx, describeUncertain(error), { priority: "critical" });
+        } else if (error instanceof GenerationEmptyReplyError) {
+          // the earlier reply is untouched; it is neither re-sent nor re-recorded as a new result
+          await replyText(ctx, botCtx, `⚠️ ${error.message}`, { priority: "critical" });
+        } else {
+          await replyText(ctx, botCtx, `重生成失败：${message}`, { priority: "critical" });
+        }
+      } finally {
+        activeSwipeOperations.delete(operationKey);
+        deps.generationRegistry.settle(run);
       }
-      const message = error instanceof Error ? error.message : String(error);
-      await replyText(ctx, botCtx, `重生成失败：${message}`, { priority: "critical" });
-    } finally {
-      activeSwipeOperations.delete(operationKey);
-    }
+    });
   });
 
   bot.command("revoke", async (ctx) => {
@@ -1864,6 +2271,10 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       await replyText(ctx, botCtx, "当前没有可撤回的最近一轮。只有通过桥接发送的最近一轮才能撤回。");
       return;
     }
+    if (deps.generationRegistry.hasActive(accountId, buildSessionKey(state.activeCharacterAvatar!, state.activeChatFile!))) {
+      await replyText(ctx, botCtx, "当前有生成任务正在进行，请先 /stop 或等待完成后再撤回。", { priority: "critical" });
+      return;
+    }
 
     const requestId = createRequestId();
     const traceId = requestId;
@@ -1882,11 +2293,14 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
     });
 
     try {
+      // Verified inside the session lock: the ST chat tail must still be exactly the recorded turn, otherwise
+      // nothing is deleted and neither the record nor the Telegram message is touched.
       await deps.chatEditService.deleteLastTurn({
         accountId,
         avatar: state.activeCharacterAvatar!,
         characterName: state.activeCharacterName!,
         chatFile: state.activeChatFile!,
+        expect: { latestMessageId: stringOrNull(turn.externalRefs.latestMessageId) },
       });
       deps.repositories.turnRepository.markTurnRevoked(turn.id);
 
@@ -1946,7 +2360,12 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         },
       });
       const message = error instanceof Error ? error.message : String(error);
-      await replyText(ctx, botCtx, `撤回失败：${message}`, { priority: "critical" });
+      await replyText(
+        ctx,
+        botCtx,
+        error instanceof TurnTailMismatchError ? `⚠️ 没有撤回：${message}` : `撤回失败：${message}`,
+        { priority: "critical" },
+      );
     }
   });
 
@@ -1975,6 +2394,33 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
 
     const accountId = getAccountId(userId, deps, botCtx);
     const data = ctx.callbackQuery.data;
+
+    if (data.startsWith("gs:")) {
+      const callback = decodeStopCallback(data);
+      const telegramChatId = ctx.chat?.id ? String(ctx.chat.id) : null;
+      if (!callback || !telegramChatId) {
+        await ctx.answerCallbackQuery({ text: "这个停止按钮已经失效" });
+        return;
+      }
+      const run = deps.generationRegistry.get(callback.runId);
+      const callbackMessageId = ctx.callbackQuery.message?.message_id;
+      if (
+        !run
+        || run.accountId !== accountId
+        || run.telegramChatId !== telegramChatId
+        || (run.progressMessageId !== null && callbackMessageId !== run.progressMessageId)
+      ) {
+        await ctx.answerCallbackQuery({ text: "这次生成已经结束，或不属于当前对话" });
+        return;
+      }
+      const outcome = requestStopForChat(deps, accountId, telegramChatId, userId, callback.runId);
+      await ctx.answerCallbackQuery({
+        text: outcome.unsupported.length > 0
+          ? "网页中继版本过旧，无法停止这次生成"
+          : outcome.already.length > 0 ? "已在停止中" : "正在停止…",
+      });
+      return;
+    }
 
     if (data.startsWith("retry:")) {
       const callback = decodeRetryCallback(data);
@@ -2014,7 +2460,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       }
 
       const operationKey = swipeOperationKey(accountId, active!.activeCharacterAvatar!, active!.activeChatFile!);
-      if (activeSwipeOperations.has(operationKey)) {
+      if (activeSwipeOperations.has(operationKey) || deps.generationRegistry.hasActive(accountId, activeSessionKey!)) {
         await ctx.answerCallbackQuery({ text: "当前回复正在处理，请稍后再点" });
         return;
       }
@@ -2045,6 +2491,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
           Number.isInteger(originalUserMessageId) && originalUserMessageId > 0
             ? originalUserMessageId
             : null,
+          "retry",
         );
       } finally {
         activeSwipeOperations.delete(operationKey);
@@ -2106,7 +2553,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       }
 
       const operationKey = swipeOperationKey(accountId, active!.activeCharacterAvatar!, active!.activeChatFile!);
-      if (activeSwipeOperations.has(operationKey)) {
+      if (activeSwipeOperations.has(operationKey) || deps.generationRegistry.hasActive(accountId, activeSessionKey!)) {
         await ctx.answerCallbackQuery({ text: "当前回复正在处理，请稍后再点" });
         return;
       }
@@ -2164,93 +2611,132 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       }
 
       const action: Extract<TelegramSwipeAction, "add" | "replace"> = callback.action;
-      const requestId = createRequestId();
-      let progress: StreamRenderer | null = null;
+      let run: GenerationRun;
       try {
-        await ctx.answerCallbackQuery({ text: action === "add" ? "正在生成新的备选回复" : "正在重新生成当前回复" });
-        deps.repositories.turnRepository.updateTurnRecord(turn.id, {
-          requestId,
-          traceId: requestId,
-          operation: "telegram_redo_stream",
-          status: "started",
-          errorMessage: null,
-        });
-        const placeholder = await replyText(
-          ctx,
-          botCtx,
-          action === "add" ? "正在生成新的备选回复…" : "正在重新生成当前回复…",
-          { priority: "critical" },
-        );
-        progress = createStreamRenderer(ctx, deps, botCtx, placeholder.message_id);
-        const generate = action === "add"
-          ? deps.chatEditService.appendLastReplySwipe.bind(deps.chatEditService)
-          : deps.chatEditService.replaceLastReplySwipe.bind(deps.chatEditService);
-        const result = await generate({
+        if (deps.generationRegistry.hasActive(accountId, activeSessionKey!)) {
+          throw new AppError("RUN_ACTIVE", "当前回复正在处理，请稍后再点", 409);
+        }
+        run = deps.generationRegistry.begin({
           accountId,
-          avatar: active!.activeCharacterAvatar!,
-          characterName: active!.activeCharacterName!,
-          chatFile: active!.activeChatFile!,
-          modelOverride: active!.activeModelOverride,
-          onProgress: async (event) => {
-            if (event.type === "delta") await progress!.onProgress(event.fullText);
-          },
-        });
-        await deleteMessagesBestEffort(ctx, botCtx, chatId, progress.getMessageIds());
-
-        const bySwipe = storedXuanxiangBySwipe(turn.externalRefs, currentIndex, result.swipeCount);
-        const selectedXuanxiang = createStoredXuanxiang(result.replyText);
-        bySwipe[result.swipeIndex] = selectedXuanxiang;
-        const display = await renderSelectedSwipe({
-          ctx,
-          botCtx,
-          chatId,
-          recordId: turn.id,
-          existingMessageIds: numericMessageIds(turn.externalRefs.botMessageIds),
-          replyText: result.replyText,
-          mvuStatus: result.mvuStatus,
-          swipeIndex: result.swipeIndex,
-          swipeCount: result.swipeCount,
-          xuanxiang: selectedXuanxiang,
-        });
-        deps.repositories.turnRepository.updateTurnRecord(turn.id, {
-          requestId,
-          traceId: requestId,
-          operation: "telegram_redo_stream",
-          status: "completed",
-          errorMessage: null,
-          externalRefs: {
-            ...turn.externalRefs,
-            botMessageIds: display.messageIds,
-            latestMessageId: result.latestRecord?.messageId ?? null,
-            latestTurnId: result.latestRecord?.turnId ?? null,
-            swipeIndex: result.swipeIndex,
-            swipeCount: result.swipeCount,
-            swipeControlMessageId: display.swipeControlMessageId,
-            xuanxiang: selectedXuanxiang,
-            xuanxiangBySwipe: bySwipe,
-            xuanxiangMessageId: display.xuanxiangMessageId,
-          },
+          telegramChatId: String(chatId),
+          sessionKey: activeSessionKey!,
+          kind: "swipe",
+          mode: runMode(deps, accountId),
+          turnRecordId: turn.id,
         });
       } catch (error) {
-        if (progress) {
-          await deleteMessagesBestEffort(ctx, botCtx, chatId, progress.getMessageIds());
-        }
-        deps.repositories.turnRepository.updateTurnRecord(turn.id, {
-          requestId,
-          traceId: requestId,
-          operation: "telegram_redo_stream",
-          status: "completed",
-          errorMessage: error instanceof Error ? error.message : String(error),
-        });
-        await replyText(
-          ctx,
-          botCtx,
-          `${action === "add" ? "生成备选" : "重新生成"}失败：${error instanceof Error ? error.message : String(error)}`,
-          { priority: "critical" },
-        );
-      } finally {
         activeSwipeOperations.delete(operationKey);
+        await ctx.answerCallbackQuery({ text: errorText(error).slice(0, 180) });
+        return;
       }
+      // Telegram rejects stale callback queries routinely; that must never leave the registered run unsettled.
+      await ctx.answerCallbackQuery({ text: action === "add" ? "正在生成新的备选回复" : "正在重新生成当前回复" })
+        .catch(() => undefined);
+
+      detach("swipe", async () => {
+        const requestId = createRequestId();
+        let progress: StreamRenderer | null = null;
+        const stopKeyboard = renderStopKeyboard(run.id);
+        const forward = async (event: StreamEvent): Promise<void> => {
+          if (event.type === "started") deps.generationRegistry.markRunning(run);
+          if (event.type === "delta" && progress) await progress.onProgress(event.fullText);
+        };
+        try {
+          deps.repositories.turnRepository.updateTurnRecord(turn.id, {
+            requestId,
+            traceId: requestId,
+            operation: "telegram_redo_stream",
+            status: "started",
+            errorMessage: null,
+          });
+          const placeholder = await replyText(
+            ctx,
+            botCtx,
+            action === "add" ? "正在生成新的备选回复…" : "正在重新生成当前回复…",
+            { priority: "critical", reply_markup: stopKeyboard },
+          );
+          run.progressMessageId = placeholder.message_id;
+          progress = createStreamRenderer(ctx, deps, botCtx, placeholder.message_id, null, 0, 1, stopKeyboard);
+          const generate = action === "add"
+            ? deps.chatEditService.appendLastReplySwipe.bind(deps.chatEditService)
+            : deps.chatEditService.replaceLastReplySwipe.bind(deps.chatEditService);
+          const result = await generate({
+            accountId,
+            avatar: active!.activeCharacterAvatar!,
+            characterName: active!.activeCharacterName!,
+            chatFile: active!.activeChatFile!,
+            modelOverride: active!.activeModelOverride,
+            signal: run.controller.signal,
+            onProgress: forward,
+          });
+          await deleteMessagesBestEffort(ctx, botCtx, chatId, progress.getMessageIds());
+
+          const bySwipe = storedXuanxiangBySwipe(turn.externalRefs, currentIndex, result.swipeCount);
+          const selectedXuanxiang = createStoredXuanxiang(result.replyText);
+          bySwipe[result.swipeIndex] = selectedXuanxiang;
+          const display = await renderSelectedSwipe({
+            ctx,
+            botCtx,
+            chatId,
+            recordId: turn.id,
+            existingMessageIds: numericMessageIds(turn.externalRefs.botMessageIds),
+            replyText: result.replyText,
+            mvuStatus: result.mvuStatus,
+            swipeIndex: result.swipeIndex,
+            swipeCount: result.swipeCount,
+            xuanxiang: selectedXuanxiang,
+          });
+          deps.repositories.turnRepository.updateTurnRecord(turn.id, {
+            requestId,
+            traceId: requestId,
+            operation: "telegram_redo_stream",
+            status: "completed",
+            errorMessage: null,
+            externalRefs: {
+              ...turn.externalRefs,
+              botMessageIds: display.messageIds,
+              latestMessageId: result.latestRecord?.messageId ?? null,
+              latestTurnId: result.latestRecord?.turnId ?? null,
+              swipeIndex: result.swipeIndex,
+              swipeCount: result.swipeCount,
+              swipeControlMessageId: display.swipeControlMessageId,
+              xuanxiang: selectedXuanxiang,
+              xuanxiangBySwipe: bySwipe,
+              xuanxiangMessageId: display.xuanxiangMessageId,
+            },
+          });
+        } catch (error) {
+          if (progress) {
+            await deleteMessagesBestEffort(ctx, botCtx, chatId, progress.getMessageIds());
+          }
+          const message = errorText(error);
+          const uncertain = error instanceof GenerationUncertainError;
+          deps.repositories.turnRepository.updateTurnRecord(turn.id, {
+            requestId,
+            traceId: requestId,
+            operation: "telegram_redo_stream",
+            status: uncertain ? "uncertain" : "completed",
+            errorMessage: message,
+          });
+          if (error instanceof GenerationCancelledError) {
+            await replyText(ctx, botCtx, describeStop(error, run), { priority: "critical" });
+          } else if (error instanceof GenerationUncertainError) {
+            await replyText(ctx, botCtx, describeUncertain(error), { priority: "critical" });
+          } else if (error instanceof GenerationEmptyReplyError) {
+            await replyText(ctx, botCtx, `⚠️ ${error.message}`, { priority: "critical" });
+          } else {
+            await replyText(
+              ctx,
+              botCtx,
+              `${action === "add" ? "生成备选" : "重新生成"}失败：${message}`,
+              { priority: "critical" },
+            );
+          }
+        } finally {
+          activeSwipeOperations.delete(operationKey);
+          deps.generationRegistry.settle(run);
+        }
+      });
       return;
     }
 
@@ -2982,6 +3468,10 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       await replyText(ctx, botCtx, "当前回复仍在生成，请生成完成后再编辑最新消息。");
       return;
     }
+    if (deps.generationRegistry.hasActive(accountId, buildSessionKey(state.activeCharacterAvatar!, state.activeChatFile!))) {
+      await replyText(ctx, botCtx, "当前有生成任务正在进行，请先 /stop 或等待完成后再编辑最新消息。");
+      return;
+    }
 
     const operationKey = swipeOperationKey(accountId, state.activeCharacterAvatar!, state.activeChatFile!);
     if (activeSwipeOperations.has(operationKey)) {
@@ -2997,6 +3487,8 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         characterName: state.activeCharacterName!,
         chatFile: state.activeChatFile!,
         text: ctx.editedMessage.text,
+        // The ST chat tail must still be this Telegram turn; otherwise nothing is edited or marked edited.
+        expect: { latestMessageId: stringOrNull(latestTurn.externalRefs.latestMessageId) },
       });
       deps.repositories.turnRepository.updateTurnExternalRefs(latestTurn.id, {
         ...latestTurn.externalRefs,
@@ -3010,7 +3502,14 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         "✏️ 已同步修改到酒馆。当前回复暂时保留；请点击“重新生成”或“生成备选”。",
       );
     } catch (error) {
-      await replyText(ctx, botCtx, `同步编辑失败：${error instanceof Error ? error.message : String(error)}`, { priority: "critical" });
+      await replyText(
+        ctx,
+        botCtx,
+        error instanceof TurnTailMismatchError
+          ? `⚠️ 未同步这次编辑：${error.message}`
+          : `同步编辑失败：${error instanceof Error ? error.message : String(error)}`,
+        { priority: "critical" },
+      );
     } finally {
       activeSwipeOperations.delete(operationKey);
     }
@@ -3061,29 +3560,16 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       return;
     }
 
-    const state = deps.sessionService.getActiveSession(accountId);
-    let operationKey: string | null = null;
-    if (state?.activeCharacterAvatar && state.activeChatFile) {
-      operationKey = swipeOperationKey(accountId, state.activeCharacterAvatar, state.activeChatFile);
-      if (activeSwipeOperations.has(operationKey)) {
-        await replyText(ctx, botCtx, "当前回复正在处理，请完成后再发送新消息。", { priority: "critical" });
-        return;
-      }
-      activeSwipeOperations.add(operationKey);
-    }
-
-    try {
-      await sendConversationText(
-        ctx,
-        deps,
-        botCtx,
-        userId,
-        ctx.message.text,
-        String(ctx.message.message_id),
-        ctx.message.message_id,
-      );
-    } finally {
-      if (operationKey) activeSwipeOperations.delete(operationKey);
-    }
+    // Generation runs detached from the update loop (see detach), so this returns as soon as the run is
+    // registered; a message sent while another generation is running is queued behind it by the session lock.
+    await sendConversationText(
+      ctx,
+      deps,
+      botCtx,
+      userId,
+      ctx.message.text,
+      String(ctx.message.message_id),
+      ctx.message.message_id,
+    );
   });
 }

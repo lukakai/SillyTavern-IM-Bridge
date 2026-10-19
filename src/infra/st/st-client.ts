@@ -20,6 +20,7 @@ import {
 } from "./st-decoders";
 import { createStGenerateError, createStRequestError } from "./st-errors";
 import { pickLatestDialogueRecord } from "./st-chat-mapper";
+import { GenerationCancelledError } from "../../core/services/generation-errors";
 
 interface StClientOptions {
   baseUrl: string;
@@ -44,7 +45,7 @@ class RenewingTimeoutController {
   private readonly hardTimer: ReturnType<typeof setTimeout>;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly idleTimeoutMs: number;
-  private reason: "idle" | "hard" | null = null;
+  private reason: "idle" | "hard" | "external" | null = null;
 
   public constructor(hardTimeoutMs: number, idleTimeoutMs: number) {
     this.idleTimeoutMs = Math.max(1_000, idleTimeoutMs);
@@ -64,8 +65,15 @@ class RenewingTimeoutController {
     return this.controller.signal;
   }
 
-  public get abortReason(): "idle" | "hard" | null {
+  public get abortReason(): "idle" | "hard" | "external" | null {
     return this.reason;
+  }
+
+  /** Abort because the caller asked for it (user stop); distinct from idle/hard timeouts. */
+  public abortExternally(): void {
+    if (this.controller.signal.aborted) return;
+    this.reason = "external";
+    this.controller.abort(new DOMException("The operation was cancelled", "AbortError"));
   }
 
   public touch(): void {
@@ -188,6 +196,8 @@ export class StClient {
     settings: StGenerationSettings;
     messages: Array<{ role: string; content: string; name?: string }>;
     onProgress?: (content: string) => Promise<void> | void;
+    /** Aborting closes the upstream request, which makes ST stop the backend generation. */
+    signal?: AbortSignal;
   }): Promise<any> {
     const payload = this.buildGeneratePayload(params.settings, params.messages, true);
     const session = await this.ensureSession();
@@ -195,6 +205,10 @@ export class StClient {
       this.options.generateTimeoutMs,
       this.options.generateIdleTimeoutMs,
     );
+    const externalSignal = params.signal;
+    const onExternalAbort = (): void => timeout.abortExternally();
+    if (externalSignal?.aborted) onExternalAbort();
+    else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
     try {
       const response = await fetch(new URL("/api/backends/chat-completions/generate", this.options.baseUrl), {
@@ -288,6 +302,9 @@ export class StClient {
         ],
       };
     } catch (error) {
+      if (timeout.abortReason === "external") {
+        throw new GenerationCancelledError("none", "user");
+      }
       if (timeout.abortReason === "idle" || timeout.abortReason === "hard") {
         const kind = timeout.abortReason === "idle" ? "idle" : "hard";
         const limitMs = kind === "idle"
@@ -299,6 +316,7 @@ export class StClient {
       }
       throw error;
     } finally {
+      externalSignal?.removeEventListener("abort", onExternalAbort);
       timeout.dispose();
     }
   }

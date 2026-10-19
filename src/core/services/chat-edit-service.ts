@@ -13,6 +13,8 @@ import {
 } from "../../infra/st/st-chat-mapper";
 import { StClient } from "../../infra/st/st-client";
 import { ConversationService, assertChatIntact } from "./conversation-service";
+import { sameBody } from "./chat-reconcile";
+import { GenerationUncertainError } from "./generation-errors";
 import { createMvuTurnContext } from "./mvu-service";
 import { SessionTaskQueue } from "./session-task-queue";
 
@@ -79,7 +81,47 @@ export function getLastTurnDetails(messages: ChatMessage[]): LastTurnDetails {
   };
 }
 
-export function removeLastTurnMessages(messages: ChatMessage[]): { chat: ChatMessage[]; removed: LastTurnDetails } {
+export interface TurnTailExpectation {
+  /** Recorded `messageId` of the dialogue record that was the chat tail when the bridge turn completed. */
+  latestMessageId: string | null;
+}
+
+export class TurnTailMismatchError extends AppError {
+  public constructor(message: string, code = "TURN_TAIL_MISMATCH") {
+    super(code, message, 409);
+    this.name = "TurnTailMismatchError";
+  }
+}
+
+/**
+ * Throw unless the current ST chat tail is still exactly the turn the bridge recorded. Used before any
+ * mutation that is tied to a specific recorded turn (revoke, edit-sync) so that work done in the ST UI
+ * or another device can never be deleted or mistaken for the bridge's turn.
+ */
+export function assertTurnTail(
+  avatar: string,
+  chatFile: string,
+  messages: ChatMessage[],
+  expect: TurnTailExpectation,
+): void {
+  if (!expect.latestMessageId) {
+    throw new TurnTailMismatchError(
+      "这条记录缺少核对信息，无法确认它仍是酒馆当前的最后一轮；未做任何修改。如确实要删除酒馆的最后一轮，请使用 /undo。",
+      "TURN_TAIL_UNVERIFIABLE",
+    );
+  }
+  const latest = pickLatestDialogueRecord(avatar, chatFile, messages);
+  if (!latest || latest.messageId !== expect.latestMessageId) {
+    throw new TurnTailMismatchError(
+      "酒馆当前的聊天末尾已不是这条记录对应的那一轮（可能在酒馆网页或其他设备上继续、修改或删除过聊天）。为避免改错内容，未做任何修改。如确实要删除酒馆的最后一轮，请使用 /undo。",
+    );
+  }
+}
+
+export function removeLastTurnMessages(
+  messages: ChatMessage[],
+  ids: { avatar: string; chatFile: string } = { avatar: "", chatFile: "" },
+): { chat: ChatMessage[]; removed: LastTurnDetails } {
   const analysis = analyzeLastTurn(messages);
   const indexes = [analysis.user?.index, analysis.assistant?.index]
     .filter((value): value is number => Number.isInteger(value))
@@ -97,8 +139,8 @@ export function removeLastTurnMessages(messages: ChatMessage[]): { chat: ChatMes
   return {
     chat: updated,
     removed: {
-      userMessage: analysis.user ? toDialogueRecord("", "", analysis.user.message, analysis.user.index, messages) : null,
-      assistantMessage: analysis.assistant ? toDialogueRecord("", "", analysis.assistant.message, analysis.assistant.index, messages) : null,
+      userMessage: analysis.user ? toDialogueRecord(ids.avatar, ids.chatFile, analysis.user.message, analysis.user.index, messages) : null,
+      assistantMessage: analysis.assistant ? toDialogueRecord(ids.avatar, ids.chatFile, analysis.assistant.message, analysis.assistant.index, messages) : null,
     },
   };
 }
@@ -106,6 +148,7 @@ export function removeLastTurnMessages(messages: ChatMessage[]): { chat: ChatMes
 export function removeLastTurnsMessages(
   messages: ChatMessage[],
   count: number,
+  ids: { avatar: string; chatFile: string } = { avatar: "", chatFile: "" },
 ): { chat: ChatMessage[]; removed: LastTurnDetails[] } {
   if (!Number.isInteger(count) || count < 1) {
     throw new AppError("UNDO_COUNT_INVALID", "删除轮数必须是正整数。", 400);
@@ -115,7 +158,7 @@ export function removeLastTurnsMessages(
   const removed: LastTurnDetails[] = [];
   for (let index = 0; index < count; index += 1) {
     try {
-      const result = removeLastTurnMessages(chat);
+      const result = removeLastTurnMessages(chat, ids);
       chat = result.chat;
       removed.push(result.removed);
     } catch (error) {
@@ -452,6 +495,8 @@ export class ChatEditService {
     avatar: string;
     characterName: string;
     chatFile: string;
+    /** When set, the chat tail must still be this recorded turn or nothing is changed. */
+    expect?: TurnTailExpectation;
   }): Promise<{ removed: LastTurnDetails; latestRecord: LatestDialogueRecord | null }> {
     const result = await this.deleteLastTurns({ ...params, count: 1 });
     return {
@@ -466,13 +511,15 @@ export class ChatEditService {
     characterName: string;
     chatFile: string;
     count: number;
+    expect?: TurnTailExpectation;
   }): Promise<{ removed: LastTurnDetails[]; latestRecord: LatestDialogueRecord | null }> {
     return this.sessionTaskQueue.runExclusive(
       buildSessionMutationKey(params.accountId, params.avatar, params.chatFile),
       async () => {
         const messages = await this.stClient.getChatMessages(params.avatar, params.chatFile);
         assertChatIntact(params.avatar, params.chatFile, messages);
-        const result = removeLastTurnsMessages(messages, params.count);
+        if (params.expect) assertTurnTail(params.avatar, params.chatFile, messages, params.expect);
+        const result = removeLastTurnsMessages(messages, params.count, { avatar: params.avatar, chatFile: params.chatFile });
 
         await this.stClient.saveChat({
           avatar: params.avatar,
@@ -495,12 +542,14 @@ export class ChatEditService {
     characterName: string;
     chatFile: string;
     text: string;
+    expect?: TurnTailExpectation;
   }): Promise<{ swipeIndex: number; swipeCount: number }> {
     return this.sessionTaskQueue.runExclusive(
       buildSessionMutationKey(params.accountId, params.avatar, params.chatFile),
       async () => {
         const messages = await this.stClient.getChatMessages(params.avatar, params.chatFile);
         assertChatIntact(params.avatar, params.chatFile, messages);
+        if (params.expect) assertTurnTail(params.avatar, params.chatFile, messages, params.expect);
         const analysis = analyzeLastTurn(messages);
         if (!analysis.user) {
           throw new AppError("NO_EDITABLE_MESSAGE", "当前会话没有可编辑的最新用户消息。", 400);
@@ -534,6 +583,7 @@ export class ChatEditService {
     characterName: string;
     chatFile: string;
     modelOverride?: string | null;
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<SwipeReplyResult> {
     return this.generateLastReplySwipe(params, "append");
@@ -545,6 +595,7 @@ export class ChatEditService {
     characterName: string;
     chatFile: string;
     modelOverride?: string | null;
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<SwipeReplyResult> {
     return this.generateLastReplySwipe(params, "replace");
@@ -556,6 +607,7 @@ export class ChatEditService {
     characterName: string;
     chatFile: string;
     modelOverride?: string | null;
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }, mode: "append" | "replace"): Promise<SwipeReplyResult> {
     return this.sessionTaskQueue.runExclusive(
@@ -583,12 +635,24 @@ export class ChatEditService {
           chatFile: params.chatFile,
           modelOverride: params.modelOverride,
           prefetchedChat: promptChat,
+          signal: params.signal,
           onProgress: params.onProgress,
         });
+        // Generation can take minutes. Re-read and refuse to write if the chat body is not exactly what this
+        // operation started from; otherwise build the result from the CURRENT chat, so its header/metadata and
+        // any other message are kept as ST has them instead of being overwritten with the stale snapshot.
+        // (ST's save API has no compare-and-swap, so a save by another tab between this read and the write below
+        // cannot be excluded.)
+        const latestChat = await this.stClient.getChatMessages(params.avatar, params.chatFile);
+        assertChatIntact(params.avatar, params.chatFile, latestChat);
+        if (!sameBody(originalChat, latestChat)) {
+          throw new GenerationUncertainError("聊天记录在生成期间被改动，未写入新的回复；请在酒馆中核对后重试");
+        }
+        const latestAssistant = latestChat[analysis.assistant.index]!;
         const swipe = mode === "append"
-          ? appendAssistantSwipe(analysis.assistant.message, candidate.assistantMessage)
-          : replaceCurrentAssistantSwipe(analysis.assistant.message, candidate.assistantMessage);
-        const updatedChat = originalChat.map((message, index) => index === analysis.assistant!.index ? swipe.message : message);
+          ? appendAssistantSwipe(latestAssistant, candidate.assistantMessage)
+          : replaceCurrentAssistantSwipe(latestAssistant, candidate.assistantMessage);
+        const updatedChat = latestChat.map((message, index) => index === analysis.assistant!.index ? swipe.message : message);
 
         await this.stClient.saveChat({
           avatar: params.avatar,
@@ -653,6 +717,7 @@ export class ChatEditService {
     characterName: string;
     chatFile: string;
     modelOverride?: string | null;
+    signal?: AbortSignal;
     onProgress?: (event: StreamEvent) => Promise<void> | void;
   }): Promise<{
     removedAssistant: LatestDialogueRecord | null;
@@ -684,6 +749,7 @@ export class ChatEditService {
           chatFile: params.chatFile,
           modelOverride: params.modelOverride,
           prefetchedChat: trimmedChat,
+          signal: params.signal,
           onProgress: params.onProgress,
         });
 

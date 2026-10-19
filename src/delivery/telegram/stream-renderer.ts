@@ -17,7 +17,11 @@ interface StreamRendererOptions {
   xuanxiangCallbackId?: string | null;
   swipeIndex?: number;
   swipeCount?: number;
+  /** Inline keyboard (the Stop button) kept on the progress message while generating, removed at the end. */
+  progressReplyMarkup?: unknown;
 }
+
+const EMPTY_INLINE_KEYBOARD = { inline_keyboard: [] as unknown[] };
 
 export class StreamRenderer {
   private readonly messageIds: number[];
@@ -35,6 +39,7 @@ export class StreamRenderer {
   private readonly xuanxiangCallbackId: string | null;
   private readonly swipeIndex: number;
   private readonly swipeCount: number;
+  private readonly progressReplyMarkup: unknown;
   private swipeControlMessageId: number | null = null;
   private xuanxiangMessageId: number | null = null;
 
@@ -57,6 +62,7 @@ export class StreamRenderer {
     this.xuanxiangCallbackId = options.xuanxiangCallbackId ?? null;
     this.swipeIndex = options.swipeIndex ?? 0;
     this.swipeCount = options.swipeCount ?? 1;
+    this.progressReplyMarkup = options.progressReplyMarkup;
   }
 
   public async onProgress(fullText: string): Promise<void> {
@@ -109,7 +115,7 @@ export class StreamRenderer {
 
     const parts = splitTelegramText(fullText, this.hardChunkSize);
     const progressParts = this.progressSingleMessageOnly ? [parts[0] ?? fullText] : parts;
-    await this.applyParts(progressParts, "ephemeral", false);
+    await this.applyParts(progressParts, "ephemeral", false, this.progressReplyMarkup);
     this.lastRenderedText = fullText;
     this.lastCommittedLength = fullText.length;
     this.lastRenderAt = Date.now();
@@ -123,8 +129,9 @@ export class StreamRenderer {
       ? renderSwipeKeyboard(this.xuanxiangCallbackId, this.swipeIndex, this.swipeCount)
       : undefined;
     const parts = splitTelegramResponse(rendered, this.hardChunkSize);
+    const finalKeyboard = combineInlineKeyboards(rendered.keyboard, swipeKeyboard);
     if (parts.length > 0) {
-      await this.applyParts(parts, "critical", true, combineInlineKeyboards(rendered.keyboard, swipeKeyboard));
+      await this.applyParts(parts, "critical", true, finalKeyboard ?? (this.progressReplyMarkup ? EMPTY_INLINE_KEYBOARD : undefined));
       this.swipeControlMessageId = this.messageIds[parts.length - 1] ?? null;
     }
     if (rendered.xuanxiang) {
@@ -162,7 +169,11 @@ export class StreamRenderer {
     for (let index = 0; index < parts.length; index += 1) {
       const rawPart = parts[index];
       const part = typeof rawPart === "string" ? { text: rawPart } : rawPart;
-      const replyMarkup = index === parts.length - 1 ? finalReplyMarkup : undefined;
+      // The first message carries the Stop button; always clear it once the final text is rendered.
+      const clearStop = index === 0 && this.progressReplyMarkup !== undefined && finalReplyMarkup !== this.progressReplyMarkup;
+      const replyMarkup = index === parts.length - 1
+        ? finalReplyMarkup
+        : (clearStop ? EMPTY_INLINE_KEYBOARD : undefined);
       if (index < this.messageIds.length) {
         if (this.sentParts[index] !== part.text || replyMarkup !== undefined || part.entities !== undefined) {
           await this.sender.editText(this.ctx, this.chatId, this.messageIds[index], part.text, {

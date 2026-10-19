@@ -80,10 +80,12 @@ describe("WebRelayService", () => {
       characterAvatar: "card.png",
     });
 
-    await expect(execution).resolves.toEqual({
+    await expect(execution).resolves.toMatchObject({
       messageIndex: 2,
       chatId: "chat",
       characterAvatar: "card.png",
+      cancelled: false,
+      cancelRaceLost: false,
     });
     expect(service.getStatus("account")).toMatchObject({ pendingJobs: 0, activeJobs: 0 });
   });

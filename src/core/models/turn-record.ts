@@ -12,7 +12,15 @@ export type TurnOperation =
   | "http_redo_stream"
   | "http_compress";
 
-export type TurnStatus = "started" | "completed" | "failed";
+/**
+ * started      : in progress
+ * completed    : finished and saved (a stop that kept a partial reply is also "completed")
+ * failed       : settled failure, nothing kept; a manual retry may be offered
+ * cancelled    : stopped by the user and nothing was kept
+ * interrupted  : the bridge restarted while it was running; the ST result is unknown
+ * uncertain    : the real ST result could not be reconciled safely; never auto-retried
+ */
+export type TurnStatus = "started" | "completed" | "failed" | "cancelled" | "interrupted" | "uncertain";
 
 export interface TurnRecord {
   id: number;

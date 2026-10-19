@@ -35,6 +35,10 @@ export interface BotEntry {
 }
 
 export interface BotManagerDependencies {
+  /** Called before a bot starts accepting work (re-opens the account in the generation registry). */
+  beforeStartBot?: (accountId: string) => void;
+  /** Called before a bot is stopped: stop and settle in-flight generations. */
+  beforeStopBot?: (accountId: string) => Promise<void>;
   configRepo: AccountConfigRepository;
   resolveHandle: (accountId: string) => string | null;
   buildRuntimeConfig: (cfg: AccountConfigRecord) => BotRuntimeConfig;
@@ -71,6 +75,7 @@ export class BotManager {
     if (!cfg) {
       throw new AppError("ACCOUNT_CONFIG_MISSING", "账号配置缺失", 404);
     }
+    this.deps.beforeStartBot?.(accountId);
     if (!cfg.telegramBotToken) {
       throw new AppError("BOT_TOKEN_MISSING", "请先配置 bot token", 400);
     }
@@ -152,6 +157,16 @@ export class BotManager {
       return;
     }
     entry.status = "stopping";
+    try {
+      await this.deps.beforeStopBot?.(accountId);
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "bot_manager",
+        accountId,
+        event: "before_stop_failed",
+        message: error instanceof Error ? error.message : String(error),
+      }));
+    }
     try {
       await entry.bot.stop();
     } catch (error) {

@@ -119,6 +119,13 @@ export interface TurnRepository {
     externalRefs?: Record<string, unknown>;
   }): number;
   getTurnRecordById(id: number): TurnRecord | null;
+  /** Newest Telegram send record for this exact account + Telegram chat + Telegram message id (any status). */
+  findTelegramSendByMessage(params: { accountId: string; chatId: string; messageId: string }): TurnRecord | null;
+  /**
+   * Startup recovery: records left "started" by a previous process can never finish. Returns the number
+   * of records changed.
+   */
+  recoverInterruptedTurns(): number;
   getLatestActiveTurnRecord(params: {
     accountId: string;
     channel: IdentityChannel;
