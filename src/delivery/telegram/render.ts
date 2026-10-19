@@ -5,6 +5,8 @@ import type {
   CharacterSummary,
   ChatSearchResult,
   LastTurnDetails,
+  LastTurnTail,
+  LastTurnView,
   LatestDialogueRecord,
   ModelSummary,
   MvuRangeHint,
@@ -617,25 +619,49 @@ export function renderHelp(): string {
   ].join("\n");
 }
 
-export function renderLastTurn(details: LastTurnDetails): string {
+export function renderLastTurn(details: LastTurnDetails | LastTurnView): string {
+  const view = details as Partial<LastTurnView>;
+  const tail: LastTurnTail = view.tail
+    ?? (details.assistantMessage ? "completed" : details.userMessage ? "awaiting_reply" : "empty");
   const lines = ["最后一轮：", ""];
 
-  if (!details.userMessage && !details.assistantMessage) {
-    lines.push("当前会话还没有可查看的尾部对话。");
-    return lines.join("\n");
-  }
+  const pushTurn = (turn: LastTurnDetails, labelEmptyReply: string | null) => {
+    if (turn.userMessage) {
+      lines.push(`用户 ${turn.userMessage.speaker}：`, turn.userMessage.text, "");
+    }
+    if (turn.assistantMessage) {
+      lines.push(`角色 ${turn.assistantMessage.speaker}：`, turn.assistantMessage.text);
+    } else if (labelEmptyReply) {
+      lines.push(labelEmptyReply);
+    }
+  };
 
-  if (details.userMessage) {
-    lines.push(`用户 ${details.userMessage.speaker}：`);
-    lines.push(details.userMessage.text);
-    lines.push("");
-  }
-
-  if (details.assistantMessage) {
-    lines.push(`角色 ${details.assistantMessage.speaker}：`);
-    lines.push(details.assistantMessage.text);
-  } else {
-    lines.push("当前尾部还没有角色回复。");
+  switch (tail) {
+    case "empty":
+      lines.push("当前会话还没有可查看的尾部对话。");
+      break;
+    case "completed":
+      lines.push("状态：✅ 已完成", "");
+      pushTurn(details, null);
+      break;
+    case "awaiting_reply":
+      lines.push("状态：⏳ 用户消息还没有角色回复（没有结果可显示）", "");
+      pushTurn(details, "角色：（还没有回复）");
+      break;
+    case "blank_reply":
+    case "blank_user": {
+      const what = tail === "blank_reply" ? "一条空的角色消息（这次生成没有可用回复）" : "一条空的用户消息";
+      lines.push(`状态：⚠️ 尾部是${what}，不是有效结果。`, "");
+      if (details.userMessage) {
+        pushTurn(details, "角色：（空，没有可用回复）");
+      } else if (view.earlierTurn && (view.earlierTurn.userMessage || view.earlierTurn.assistantMessage)) {
+        lines.push("下面是更早的一轮，不是这次的结果：", "");
+        pushTurn(view.earlierTurn, null);
+      } else {
+        lines.push("更早没有可显示的对话。");
+      }
+      break;
+    }
   }
 
   return lines.join("\n").trim();

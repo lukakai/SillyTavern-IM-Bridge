@@ -120,6 +120,23 @@ export interface LastTurnDetails {
   assistantMessage: LatestDialogueRecord | null;
 }
 
+/**
+ * What the very end of the chat looks like, for DISPLAY only (/last). Unlike the shared mutation analysis, which
+ * ignores blank messages, this sees a blank message at the tail so an older reply is never presented as the current one.
+ *  - completed       : the tail is a normal assistant reply
+ *  - awaiting_reply  : the tail is a user message nothing has answered
+ *  - blank_reply     : the tail is an empty / whitespace-only assistant message (no usable reply)
+ *  - blank_user      : the tail is an empty / whitespace-only user message
+ *  - empty           : nothing to show
+ */
+export type LastTurnTail = "completed" | "awaiting_reply" | "blank_reply" | "blank_user" | "empty";
+
+export interface LastTurnView extends LastTurnDetails {
+  tail: LastTurnTail;
+  /** For a blank tail that does not follow a user message: the most recent real turn before it (NOT the current result). */
+  earlierTurn: LastTurnDetails | null;
+}
+
 export interface CharacterCardDetails {
   avatar: string;
   name: string;

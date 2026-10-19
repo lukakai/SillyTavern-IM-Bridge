@@ -1,6 +1,7 @@
 ﻿import type { ChatMessage, HistorySyncRecord, HistorySyncResult, LastTurnDetails, LatestDialogueRecord, StreamEvent } from "../models/index";
 import type { HistorySyncRepository, HistorySyncSnapshot } from "../ports/repositories";
 import { AppError } from "../../shared/errors/app-error";
+import type { LastTurnView } from "../models/chat";
 import type { MvuStatusSnapshot } from "../models/index";
 import { buildSessionKey, buildSessionMutationKey } from "../../shared/utils/ids";
 import {
@@ -71,6 +72,60 @@ export function analyzeLastTurn(messages: ChatMessage[]): LastTurnAnalysis {
   }
 
   return { user: null, assistant: lastDialogue };
+}
+
+function isBlankText(message: ChatMessage | undefined): boolean {
+  return typeof message?.mes !== "string" || message.mes.trim().length === 0;
+}
+
+/**
+ * READ-ONLY description of the chat tail for /last. It looks at the RAW tail (system messages aside), so a blank
+ * assistant message is reported as such instead of being skipped. It is deliberately separate from `analyzeLastTurn`:
+ * revoke / undo / edit / redo / swipes keep using that shared analysis unchanged, and nothing here writes.
+ */
+export function describeLastTurnView(avatar: string, chatFile: string, messages: ChatMessage[]): LastTurnView {
+  const record = (index: number) => toDialogueRecord(avatar, chatFile, messages[index], index, messages);
+  const refRecord = (ref: MessageRef | null) =>
+    ref ? toDialogueRecord(avatar, chatFile, ref.message, ref.index, messages) : null;
+
+  let tailIndex = -1;
+  for (let index = messages.length - 1; index >= 1; index -= 1) {
+    if (messages[index]?.is_system) continue;
+    tailIndex = index;
+    break;
+  }
+  if (tailIndex < 0) return { tail: "empty", userMessage: null, assistantMessage: null, earlierTurn: null };
+
+  const tail = messages[tailIndex]!;
+  if (!isBlankText(tail)) {
+    if (tail.is_user) {
+      return { tail: "awaiting_reply", userMessage: record(tailIndex), assistantMessage: null, earlierTurn: null };
+    }
+    const analysis = analyzeLastTurn(messages);
+    return {
+      tail: "completed",
+      userMessage: refRecord(analysis.user),
+      assistantMessage: refRecord(analysis.assistant),
+      earlierTurn: null,
+    };
+  }
+
+  // Blank tail. If it directly follows a real user message, that is the message it failed to answer.
+  let pendingUser = null as ReturnType<typeof record>;
+  if (!tail.is_user) {
+    for (let index = tailIndex - 1; index >= 1; index -= 1) {
+      if (messages[index]?.is_system) continue;
+      if (messages[index]!.is_user && !isBlankText(messages[index])) pendingUser = record(index);
+      break;
+    }
+  }
+  const earlier = pendingUser ? null : analyzeLastTurn(messages.slice(0, tailIndex));
+  return {
+    tail: tail.is_user ? "blank_user" : "blank_reply",
+    userMessage: pendingUser,
+    assistantMessage: null,
+    earlierTurn: earlier ? { userMessage: refRecord(earlier.user), assistantMessage: refRecord(earlier.assistant) } : null,
+  };
 }
 
 export function getLastTurnDetails(messages: ChatMessage[]): LastTurnDetails {
@@ -419,6 +474,12 @@ export class ChatEditService {
       userMessage: analysis.user ? toDialogueRecord(params.avatar, params.chatFile, analysis.user.message, analysis.user.index, messages) : null,
       assistantMessage: analysis.assistant ? toDialogueRecord(params.avatar, params.chatFile, analysis.assistant.message, analysis.assistant.index, messages) : null,
     };
+  }
+
+  /** Read-only tail description for /last (see describeLastTurnView). Never writes. */
+  public async getLastTurnView(params: { avatar: string; chatFile: string }): Promise<LastTurnView> {
+    const messages = await this.stClient.getChatMessages(params.avatar, params.chatFile);
+    return describeLastTurnView(params.avatar, params.chatFile, messages);
   }
 
   public async getChatHistory(params: {

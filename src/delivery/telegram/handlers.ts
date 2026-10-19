@@ -1966,7 +1966,8 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       return;
     }
 
-    const details = await deps.chatEditService.getLastTurn({
+    // Read-only tail description: shows a blank/unanswered tail as such instead of an older reply as "the last turn".
+    const details = await deps.chatEditService.getLastTurnView({
       avatar: state.activeCharacterAvatar!,
       chatFile: state.activeChatFile!,
     });
