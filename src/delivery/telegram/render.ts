@@ -23,6 +23,13 @@ import {
   type XuanxiangOption,
   type XuanxiangPanel,
 } from "./xuanxiang";
+import {
+  extractCatOptions,
+  formatOptionBadge,
+  renderCatOptionsKeyboard,
+  type CatOptionCallbackTarget,
+} from "./cat-options";
+import { combineInlineKeyboards } from "./swipe";
 
 function formatDateTime(value: string | number | null): string {
   const timestamp = timestampToMillis(value);
@@ -108,6 +115,11 @@ export function renderCharacterModeSelection(characterName: string): { text: str
   };
 }
 
+function cleanGreetingText(input: string): string {
+  const rendered = renderTelegramResponse(input);
+  return rendered.text || input.trim();
+}
+
 export function renderGreetingSelection(
   characterName: string,
   greetings: string[],
@@ -123,8 +135,9 @@ export function renderGreetingSelection(
     keyboard.row();
   }
   keyboard.text("✅ 使用这个开头", `greet:u:${safeIndex}`);
+  const preview = cleanGreetingText(greetings[safeIndex] ?? "");
   return {
-    text: `角色：${characterName}\n请选择开场白（${safeIndex + 1} / ${safeTotal}）：\n\n${greetings[safeIndex] ?? ""}`.trim(),
+    text: `角色：${characterName}\n请选择开场白（${safeIndex + 1} / ${safeTotal}）：\n\n${preview}`.trim(),
     keyboard,
   };
 }
@@ -166,9 +179,25 @@ export function renderHistoryPage(characterName: string, chats: ChatSearchResult
   };
 }
 
+export function stripReplyMarkupForPreview(input: string): string {
+  return input
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(?:think_nya|report_nya)~?\b[^>]*>[\s\S]*?<\/(?:think_nya|report_nya)~?>/gi, " ")
+    .replace(/<(?:think|thinking)\b[^>]*>[\s\S]*?<\/(?:think|thinking)>/gi, " ")
+    .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*?(?:<\/UpdateVariable(?:variable)?>|$)/gi, " ")
+    .replace(/<status_current_variables\b[^>]*>[\s\S]*?<\/status_current_variables>/gi, " ")
+    .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, " ")
+    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?<\/(?:send_message|add_friend)>/gi, " ")
+    .replace(/<(?:options|xuanxiang|branches|comment|summary|background)\b[^>]*>[\s\S]*?<\/(?:options|xuanxiang|branches|comment|summary|background)>/gi, " ")
+    .replace(/<\/?(?:game|content|details|thought|os)\b[^>]*>/gi, " ")
+    .trim();
+}
+
 function truncatePreview(input: string, maxLength = 100): string {
-  const compact = compactText(input);
-  return compact.length > maxLength ? `${compact.slice(0, maxLength - 1)}…` : compact;
+  const stripped = stripReplyMarkupForPreview(input);
+  const compact = compactText(stripped || input);
+  const chars = Array.from(compact);
+  return chars.length > maxLength ? `${chars.slice(0, maxLength - 1).join("")}…` : compact;
 }
 
 export function renderRecentSessionsPage(recentSessions: RecentSessionPreview[]): { text: string; keyboard: InlineKeyboard } {
@@ -268,6 +297,15 @@ export function renderCurrentState(
   return `${base}\n${extraLines.join("\n")}`;
 }
 
+function clampNonSplittingSurrogate(text: string, index: number): number {
+  if (index <= 0 || index >= text.length) return index;
+  const prev = text.charCodeAt(index - 1);
+  if (prev >= 0xd800 && prev <= 0xdbff) {
+    return index - 1;
+  }
+  return index;
+}
+
 export function splitTelegramText(text: string, maxLength = 3500): string[] {
   if (text.length <= maxLength) {
     return [text];
@@ -282,7 +320,7 @@ export function splitTelegramText(text: string, maxLength = 3500): string[] {
       splitIndex = remaining.lastIndexOf("\n", maxLength);
     }
     if (splitIndex < maxLength / 2) {
-      splitIndex = maxLength;
+      splitIndex = clampNonSplittingSurrogate(remaining, maxLength);
     }
 
     const chunk = remaining.slice(0, splitIndex).trimEnd();
@@ -310,11 +348,14 @@ export interface TelegramResponseRender {
   entities: MessageEntity[];
   keyboard: InlineKeyboard | null;
   xuanxiang: (XuanxiangPanel & { options: XuanxiangOption[] }) | null;
+  catOptions?: string[] | null;
+  panelStartOffset?: number | null;
 }
 
 export interface TelegramResponseRenderOptions {
   xuanxiangCallbackId?: string | null;
   xuanxiangState?: XuanxiangInteractionState;
+  optionCallbackTarget?: CatOptionCallbackTarget | null;
 }
 
 export interface TelegramMessagePart {
@@ -322,61 +363,199 @@ export interface TelegramMessagePart {
   entities?: MessageEntity[];
 }
 
-interface ThoughtPlaceholderResult {
-  text: string;
-  thoughts: string[];
+type InlineStashBlock =
+  | { type: "think"; body: string }
+  | { type: "think_nya"; body: string }
+  | { type: "report_nya"; body: string }
+  | { type: "background"; body: string }
+  | { type: "details"; title: string; body: string }
+  | { type: "inner_thought"; body: string };
+
+function unescapeCatThoughtEntities(input: string): string {
+  return input
+    .replace(/&#8203;|\u200b/gi, "")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&amp;/gi, "&");
 }
 
-function extractThoughtPlaceholders(rawText: string): ThoughtPlaceholderResult {
-  const thoughts: string[] = [];
-  let text = rawText
-    .replace(/\\(?=<!--|<\/?(?:content|branches|details|summary|think|thinking|xuanxiang)\b)/gi, "")
-    .replace(/^\\(?=#{1,6}\s*(?:正文|content)\s*$)/gim, "");
-  const stash = (content: string): string => {
-    const cleaned = content.trim();
-    if (!cleaned) return "";
-    const index = thoughts.push(cleaned) - 1;
-    return `\u0000ST_THINK_${index}\u0000`;
-  };
-
-  text = text.replace(
-    /<!--\s*begin_of_(?:Subtext_)?think\s*-->([\s\S]*?)<!--\s*end_of_(?:Subtext_)?think\s*-->/gi,
-    (_match, content: string) => stash(content),
-  );
-  text = text.replace(
-    /<(think|thinking)\b[^>]*>([\s\S]*?)<\/\1>/gi,
-    (_match, _tag: string, content: string) => stash(content),
-  );
-
-  return { text, thoughts };
+function cleanPanelBlockText(input: string): string {
+  return unescapeCatThoughtEntities(
+    input
+      .replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi, "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/(?:p|div|li)>/gi, "\n")
+      .replace(/<\/?[a-zA-Z][^>\n]*>/g, ""),
+  )
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
-function materializeThoughts(text: string, thoughts: string[]): { text: string; entities: MessageEntity[] } {
-  const entities: MessageEntity[] = [];
-  const tokenPattern = /\u0000ST_THINK_(\d+)\u0000/g;
-  const label = "💭 思考过程（点击展开）\n";
-  let output = "";
-  let cursor = 0;
+function sortTelegramEntities(entities: MessageEntity[]): MessageEntity[] {
+  return [...entities].sort((left, right) => (left.offset - right.offset) || (right.length - left.length));
+}
 
-  for (const match of text.matchAll(tokenPattern)) {
-    const matchIndex = match.index ?? 0;
-    const thought = thoughts[Number(match[1])] ?? "";
-    output += text.slice(cursor, matchIndex);
-    output += label;
-    const offset = output.length;
-    output += thought;
-    if (thought) {
-      entities.push({
-        type: "expandable_blockquote",
-        offset,
-        length: thought.length,
-      });
-    }
-    cursor = matchIndex + match[0].length;
+class RichTextBuilder {
+  private buffer = "";
+  private readonly entityList: MessageEntity[] = [];
+
+  public get length(): number {
+    return this.buffer.length;
   }
 
-  output += text.slice(cursor);
-  return { text: output.trim(), entities };
+  public get isEmpty(): boolean {
+    return this.buffer.length === 0;
+  }
+
+  public append(text: string): void {
+    if (!text) return;
+    this.buffer += text;
+  }
+
+  public appendWithEntity(text: string, type: "bold" | "italic" | "code" | "blockquote" | "expandable_blockquote"): void {
+    if (!text) return;
+    const offset = this.buffer.length;
+    this.buffer += text;
+    this.entityList.push({ type, offset, length: text.length });
+  }
+
+  public appendBlockquote(
+    expandable: boolean,
+    renderInner: (inner: RichTextBuilder) => void,
+  ): void {
+    const inner = new RichTextBuilder();
+    renderInner(inner);
+    const built = inner.build(false);
+    if (!built.text) return;
+    const baseOffset = this.buffer.length;
+    this.buffer += built.text;
+    this.entityList.push({
+      type: expandable ? "expandable_blockquote" : "blockquote",
+      offset: baseOffset,
+      length: built.text.length,
+    });
+    for (const entity of built.entities) {
+      this.entityList.push({
+        ...entity,
+        offset: baseOffset + entity.offset,
+      });
+    }
+  }
+
+  public appendRendered(rendered: { text: string; entities: MessageEntity[] }): void {
+    if (!rendered.text) return;
+    const baseOffset = this.buffer.length;
+    this.buffer += rendered.text;
+    for (const entity of rendered.entities) {
+      this.entityList.push({
+        ...entity,
+        offset: baseOffset + entity.offset,
+      });
+    }
+  }
+
+  public ensureParagraphBreak(): void {
+    if (!this.buffer) return;
+    if (this.buffer.endsWith("\n\n")) return;
+    if (this.buffer.endsWith("\n")) {
+      this.buffer += "\n";
+    } else {
+      this.buffer += "\n\n";
+    }
+  }
+
+  public build(trimWhitespace = true): { text: string; entities: MessageEntity[] } {
+    if (!trimWhitespace) {
+      return {
+        text: this.buffer,
+        entities: sortTelegramEntities(this.entityList),
+      };
+    }
+
+    let leadingTrim = 0;
+    while (leadingTrim < this.buffer.length && /\s/.test(this.buffer[leadingTrim]!)) {
+      leadingTrim += 1;
+    }
+    let trailingEnd = this.buffer.length;
+    while (trailingEnd > leadingTrim && /\s/.test(this.buffer[trailingEnd - 1]!)) {
+      trailingEnd -= 1;
+    }
+
+    const text = this.buffer.slice(leadingTrim, trailingEnd);
+    const entities = sortTelegramEntities(
+      this.entityList.flatMap((entity): MessageEntity[] => {
+        const start = Math.max(entity.offset, leadingTrim);
+        const end = Math.min(entity.offset + entity.length, trailingEnd);
+        if (start >= end) return [];
+        return [{
+          ...entity,
+          offset: start - leadingTrim,
+          length: end - start,
+        }];
+      }),
+    );
+    return { text, entities };
+  }
+}
+
+function isSceneBannerLine(trimmedLine: string): string | null {
+  const match = trimmedLine.match(/^『([^』\n]{6,140})』$/);
+  if (!match) return null;
+  const inner = match[1].trim();
+  if (!inner || /[？！?!…~～]$/.test(inner)) return null;
+  const hasTimeOrDate = /\d{1,2}[:：,，]\d{2}|\d{1,4}年|\d{1,2}月\d{1,2}日|星期[一二三四五六日天]|周[一二三四五六日天]/.test(inner);
+  const separatorSegments = inner.split(/[-–—｜|·]/).filter((part) => part.trim().length > 0);
+  if (hasTimeOrDate || separatorSegments.length >= 3) {
+    return inner;
+  }
+  return null;
+}
+
+function appendPlainProseWithSceneStyling(builder: RichTextBuilder, segment: string): void {
+  if (!segment) return;
+  const lines = segment.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const rawLine = lines[index]!;
+    const trimmed = rawLine.trim();
+    const sceneBanner = isSceneBannerLine(trimmed);
+    if (sceneBanner) {
+      builder.ensureParagraphBreak();
+      builder.appendBlockquote(false, (inner) => {
+        inner.appendWithEntity(`📍 ${sceneBanner}`, "bold");
+      });
+    } else if (/^---+$/.test(trimmed)) {
+      builder.ensureParagraphBreak();
+      builder.appendWithEntity("─── ✦ ───", "italic");
+    } else {
+      builder.append(rawLine);
+    }
+
+    if (index < lines.length - 1) {
+      builder.append("\n");
+    }
+  }
+}
+
+function appendSummaryBodyWithHighlights(inner: RichTextBuilder, rawSummary: string): void {
+  const normalized = rawSummary
+    .split("\n")
+    .map((line) => line.replace(/^\s*-\s+/, "• "))
+    .join("\n");
+  const tagPattern = /【[^】\n]{2,18}】/g;
+  let cursor = 0;
+  for (const match of normalized.matchAll(tagPattern)) {
+    const idx = match.index ?? 0;
+    inner.append(normalized.slice(cursor, idx));
+    inner.appendWithEntity(match[0], "bold");
+    cursor = idx + match[0].length;
+  }
+  inner.append(normalized.slice(cursor));
 }
 
 function parseBranchChoices(branchBody: string): TelegramBranchChoice[] {
@@ -501,81 +680,305 @@ export function renderMvuStatus(status: MvuStatusSnapshot, maxLength = 2600): st
   return lines.join("\n").trim();
 }
 
-function appendMvuStatus(
-  text: string,
-  entities: MessageEntity[],
-  status: MvuStatusSnapshot | null,
-): { text: string; entities: MessageEntity[] } {
-  if (!status) return { text, entities };
-  const body = renderMvuStatus(status);
-  if (!body) return { text, entities };
-  const label = "📊 MVU 状态（点击展开）\n";
-  const prefix = text ? `${text}\n\n${label}` : label;
-  return {
-    text: `${prefix}${body}`,
-    entities: [
-      ...entities,
-      {
-        type: "expandable_blockquote",
-        offset: prefix.length,
-        length: body.length,
-      },
-    ],
-  };
+function resolveOptionCallbackTarget(options: TelegramResponseRenderOptions): CatOptionCallbackTarget {
+  if (options.optionCallbackTarget) {
+    return options.optionCallbackTarget;
+  }
+  const xqId = options.xuanxiangCallbackId?.trim() ?? "";
+  if (/^\d+$/.test(xqId) && Number(xqId) > 0) {
+    return { kind: "turn", recordId: xqId };
+  }
+  return { kind: "tail" };
 }
 
-/** Converts SillyTavern branch markup into Telegram text and inline choice buttons. */
+/**
+ * Cleans live streaming delta text so raw XML wrappers (`<game>`, `<think_nya>`, `<options>`, `<summary>`)
+ * do not clutter the in-progress Telegram message before `onDone` renders the final interactive cards.
+ */
+export function formatStreamingPreview(rawText: string): string {
+  let text = rawText
+    .replace(/\\(?=<!--|<\/?(?:content|game|branches|options|option|details|summary|comment|background|think|thinking|think_nya|report_nya|thought|os|xuanxiang)\b)/gi, "")
+    .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*?(?:<\/UpdateVariable(?:variable)?>|$)/gi, "")
+    .replace(/<status_current_variables\b[^>]*>[\s\S]*?(?:<\/status_current_variables>|$)/gi, "")
+    .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
+    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?(?:<\/(?:send_message|add_friend)>|$)/gi, "")
+    .replace(/<!--\s*begin_of_(?:Subtext_)?think\s*-->[\s\S]*?<!--\s*end_of_(?:Subtext_)?think\s*-->/gi, "💭 已完成前置思考\n\n")
+    .replace(/<(?:think_nya|report_nya)~?\b[^>]*>[\s\S]*?<\/(?:think_nya|report_nya)~?>/gi, "🐾 已完成小猫思考\n\n")
+    .replace(/<(?:think|thinking)\b[^>]*>[\s\S]*?<\/(?:think|thinking)>/gi, "💭 已完成前置思考\n\n");
+
+  const unclosedThought = text.match(/<(think_nya|report_nya|think|thinking)~?\b[^>]*>([\s\S]*)$/i);
+  if (unclosedThought && typeof unclosedThought.index === "number") {
+    const prefix = text.slice(0, unclosedThought.index).trim();
+    const isCat = /nya/i.test(unclosedThought[1] ?? "");
+    const thoughtTail = unescapeCatThoughtEntities(unclosedThought[2] ?? "").trim();
+    const tailPreview = Array.from(thoughtTail).slice(-500).join("");
+    const header = isCat ? "🐾 小猫正在思考构思中…" : "💭 正在思考构思中…";
+    return [prefix, header, tailPreview].filter(Boolean).join("\n\n").trim();
+  }
+
+  let hasTrailingPanel = false;
+  const panelStart = text.search(/<(?:options|xuanxiang|branches|comment)\b|(?<!<details\b[^>]*>\s*)<summary\b/i);
+  if (panelStart >= 0) {
+    text = text.slice(0, panelStart);
+    hasTrailingPanel = true;
+  }
+
+  text = text
+    .replace(/<\/?(?:game|content|details|summary|thought|os|background)\b[^>]*>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/^\s*#{1,6}\s*(?:正文|content)\s*$/gim, "")
+    .replace(/<\/?[a-zA-Z_][^>\n]{0,40}$/, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => {
+      const banner = isSceneBannerLine(line.trim());
+      return banner ? `📍 ${banner}` : line;
+    })
+    .join("\n")
+    .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n")
+    .trim();
+
+  if (hasTrailingPanel) {
+    text = text
+      ? `${text}\n\n✨ 正在整理神谕手札与行动选项…`
+      : "✨ 正在整理神谕手札与行动选项…";
+  }
+
+  return text || "✍️ 正在生成正文…";
+}
+
+/** Converts SillyTavern & Meowssiah ("小猫之神") markup into native Telegram rich cards and interactive buttons. */
 export function renderTelegramResponse(
   rawText: string,
   mvuStatus: MvuStatusSnapshot | null = null,
   options: TelegramResponseRenderOptions = {},
 ): TelegramResponseRender {
-  const extracted = extractThoughtPlaceholders(rawText);
-  let text = extracted.text
+  const inlineBlocks: InlineStashBlock[] = [];
+  const stashBlock = (block: InlineStashBlock): string => {
+    const idx = inlineBlocks.push(block) - 1;
+    return `\n\n\u0000ST_BLOCK_${idx}\u0000\n\n`;
+  };
+
+  let text = rawText
+    .replace(/\\(?=<!--|<\/?(?:content|game|branches|options|option|details|summary|comment|background|think|thinking|think_nya|report_nya|thought|os|xuanxiang)\b)/gi, "")
+    .replace(/^\\(?=#{1,6}\s*(?:正文|content)\s*$)/gim, "")
     .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*?<\/UpdateVariable(?:variable)?>/gi, "")
     .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*$/gi, "")
     .replace(/<status_current_variables\b[^>]*>[\s\S]*?<\/status_current_variables>/gi, "")
     .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
-    .replace(/<\/?content\b[^>]*>/gi, "")
-    .replace(/<\/?(?:think|thinking)\b[^>]*>/gi, "")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/^\s*#{1,6}\s*(?:正文|content)\s*$/gim, "")
-    .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n")
-    .trim();
+    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?<\/(?:send_message|add_friend)>/gi, "");
+
+  text = text.replace(
+    /<!--\s*begin_of_(?:Subtext_)?think\s*-->([\s\S]*?)<!--\s*end_of_(?:Subtext_)?think\s*-->/gi,
+    (_match, content: string) => {
+      const cleaned = content.trim();
+      return cleaned ? stashBlock({ type: "think", body: cleaned }) : "";
+    },
+  );
+  text = text.replace(
+    /<(think|thinking)\b[^>]*>([\s\S]*?)<\/\1>/gi,
+    (_match, _tag: string, content: string) => {
+      const cleaned = content.trim();
+      return cleaned ? stashBlock({ type: "think", body: cleaned }) : "";
+    },
+  );
+  text = text.replace(
+    /<(think_nya|report_nya)~?\b[^>]*>([\s\S]*?)<\/(?:think_nya|report_nya)~?>/gi,
+    (_match, tag: string, content: string) => {
+      const cleaned = unescapeCatThoughtEntities(content).trim();
+      if (!cleaned) return "";
+      const blockType = tag.toLowerCase().startsWith("report") ? "report_nya" : "think_nya";
+      return stashBlock({ type: blockType, body: cleaned });
+    },
+  );
+  text = text.replace(/<\/?(?:think|thinking|think_nya|report_nya)~?\b[^>]*>/gi, "");
+
   const xuanxiangExtraction = extractXuanxiang(text);
   text = xuanxiangExtraction.text;
-  const branchPattern = /<branches\b[^>]*>([\s\S]*?)<\/branches>/i;
-  const match = branchPattern.exec(text);
-  let keyboard: InlineKeyboard | null = null;
 
-  if (match) {
-    const choices = parseBranchChoices(match[1]);
+  const branchPattern = /<branches\b[^>]*>([\s\S]*?)<\/branches>/i;
+  const branchMatch = branchPattern.exec(text);
+  let branchKeyboard: InlineKeyboard | null = null;
+
+  if (branchMatch) {
+    const choices = parseBranchChoices(branchMatch[1]);
     if (choices.length === 0) {
-      text = text
-      .replace(/<\/?branches\b[^>]*>/gi, "")
-      .replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/gi, "")
-      .replace(/<\/?details\b[^>]*>/gi, "")
-      .trim();
+      text = `${text.slice(0, branchMatch.index)}${text.slice(branchMatch.index + branchMatch[0].length)}`.trim();
     } else {
       const renderedChoices = [
         "请选择：",
         "",
         ...choices.map((choice) => `${choice.label}. ${choice.text}`),
       ].join("\n");
-      text = `${text.slice(0, match.index)}${renderedChoices}${text.slice(match.index + match[0].length)}`.trim();
-      keyboard = new InlineKeyboard();
-
+      text = `${text.slice(0, branchMatch.index)}${renderedChoices}${text.slice(branchMatch.index + branchMatch[0].length)}`.trim();
+      branchKeyboard = new InlineKeyboard();
       choices.forEach((choice, index) => {
-        keyboard!.text(choice.label, `branch:${choice.label}`);
+        branchKeyboard!.text(choice.label, `branch:${choice.label}`);
         if ((index + 1) % 5 === 0 || index === choices.length - 1) {
-          keyboard!.row();
+          branchKeyboard!.row();
         }
       });
     }
   }
 
-  const materialized = materializeThoughts(text, extracted.thoughts);
-  const withMvu = appendMvuStatus(materialized.text, materialized.entities, mvuStatus);
+  // Inline background / details / thought blocks
+  text = text.replace(
+    /<background\b[^>]*>([\s\S]*?)<\/background>/gi,
+    (_match, content: string) => {
+      const cleaned = cleanPanelBlockText(content);
+      return cleaned ? stashBlock({ type: "background", body: cleaned }) : "";
+    },
+  );
+  text = text.replace(
+    /<details\b[^>]*>\s*(?:<summary\b[^>]*>([\s\S]*?)<\/summary>\s*)?([\s\S]*?)<\/details>/gi,
+    (_match, rawTitle: string | undefined, content: string) => {
+      const title = cleanPanelBlockText(rawTitle ?? "").replace(/\s+/g, " ").trim() || "内心活动";
+      const cleaned = cleanPanelBlockText(content);
+      return cleaned ? stashBlock({ type: "details", title, body: cleaned }) : "";
+    },
+  );
+  text = text.replace(
+    /<(thought|os)\b[^>]*>([\s\S]*?)<\/(?:thought|os)>/gi,
+    (_match, _tag: string, content: string) => {
+      const cleaned = cleanPanelBlockText(content);
+      return cleaned ? stashBlock({ type: "inner_thought", body: cleaned }) : "";
+    },
+  );
+
+  // Bottom panel blocks: <options>, <comment>, standalone <summary>
+  const catOptionsExtraction = extractCatOptions(text);
+  text = catOptionsExtraction.text;
+  const catOptions = catOptionsExtraction.options;
+
+  const comments: string[] = [];
+  text = text.replace(/<comment\b[^>]*>([\s\S]*?)<\/comment>/gi, (_match, content: string) => {
+    const cleaned = cleanPanelBlockText(content);
+    if (cleaned) comments.push(cleaned);
+    return "";
+  });
+
+  const summaries: string[] = [];
+  text = text.replace(/<summary\b[^>]*>([\s\S]*?)<\/summary>/gi, (_match, content: string) => {
+    const cleaned = cleanPanelBlockText(content);
+    if (cleaned) summaries.push(cleaned);
+    return "";
+  });
+
+  text = text
+    .replace(/<\/?(?:game|content|branches|options|option|details|summary|comment|background|thought|os)\b[^>]*>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/^\s*#{1,6}\s*(?:正文|content)\s*$/gim, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\n*\s*---+\s*\n+(?=\s*『[^』\n]{6,140}』\s*(?:\n|$))/g, "\n\n")
+    .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n")
+    .trim();
+
+  const proseBuilder = new RichTextBuilder();
+  const blockTokenPattern = /\u0000ST_BLOCK_(\d+)\u0000/g;
+  let cursor = 0;
+
+  for (const tokenMatch of text.matchAll(blockTokenPattern)) {
+    const tokenIndex = tokenMatch.index ?? 0;
+    appendPlainProseWithSceneStyling(proseBuilder, text.slice(cursor, tokenIndex));
+    const block = inlineBlocks[Number(tokenMatch[1])];
+    if (block) {
+      if (block.type === "think") {
+        // Keep exact header format pinned by existing thinking tests
+        proseBuilder.append("💭 思考过程（点击展开）\n");
+        proseBuilder.appendWithEntity(block.body, "expandable_blockquote");
+      } else if (block.type === "think_nya") {
+        proseBuilder.appendWithEntity("🐾 小猫思考（点击展开）", "bold");
+        proseBuilder.append("\n");
+        proseBuilder.appendWithEntity(block.body, "expandable_blockquote");
+      } else if (block.type === "report_nya") {
+        proseBuilder.appendWithEntity("📋 小猫报告（点击展开）", "bold");
+        proseBuilder.append("\n");
+        proseBuilder.appendWithEntity(block.body, "expandable_blockquote");
+      } else if (block.type === "background") {
+        proseBuilder.appendWithEntity("🎬 幕后剧情（点击展开）", "bold");
+        proseBuilder.append("\n");
+        proseBuilder.appendWithEntity(block.body, "expandable_blockquote");
+      } else if (block.type === "details") {
+        proseBuilder.appendWithEntity(`💭 ${block.title}（点击展开）`, "bold");
+        proseBuilder.append("\n");
+        proseBuilder.appendWithEntity(block.body, "expandable_blockquote");
+      } else if (block.type === "inner_thought") {
+        proseBuilder.appendWithEntity("💭 内心独白", "bold");
+        proseBuilder.append("\n");
+        proseBuilder.appendWithEntity(
+          block.body,
+          block.body.length > 140 ? "expandable_blockquote" : "blockquote",
+        );
+      }
+    }
+    cursor = tokenIndex + tokenMatch[0].length;
+  }
+  appendPlainProseWithSceneStyling(proseBuilder, text.slice(cursor));
+
+  const builtProse = proseBuilder.build(true);
+
+  const mvuBody = mvuStatus ? renderMvuStatus(mvuStatus) : "";
+  const hasFooterPanel = comments.length > 0 || summaries.length > 0 || Boolean(mvuBody) || Boolean(catOptions?.length);
+
+  const finalBuilder = new RichTextBuilder();
+  finalBuilder.appendRendered(builtProse);
+
+  let panelStartOffset: number | null = null;
+  if (hasFooterPanel) {
+    if (!finalBuilder.isEmpty) {
+      finalBuilder.ensureParagraphBreak();
+      panelStartOffset = finalBuilder.length;
+    }
+
+    if (comments.length > 0) {
+      finalBuilder.ensureParagraphBreak();
+      finalBuilder.appendWithEntity("🐾 小猫悄悄话（点击展开）", "bold");
+      finalBuilder.append("\n");
+      finalBuilder.appendWithEntity(comments.join("\n\n"), "expandable_blockquote");
+    }
+
+    if (summaries.length > 0) {
+      finalBuilder.ensureParagraphBreak();
+      finalBuilder.appendWithEntity("📖 剧情场记卡（点击展开）", "bold");
+      finalBuilder.append("\n");
+      finalBuilder.appendBlockquote(true, (inner) => {
+        appendSummaryBodyWithHighlights(inner, summaries.join("\n\n"));
+      });
+    }
+
+    if (mvuBody) {
+      finalBuilder.ensureParagraphBreak();
+      finalBuilder.append("📊 MVU 状态（点击展开）\n");
+      finalBuilder.appendWithEntity(mvuBody, "expandable_blockquote");
+    }
+
+    if (catOptions && catOptions.length > 0) {
+      finalBuilder.ensureParagraphBreak();
+      finalBuilder.appendWithEntity("🎯 请选择行动回应", "bold");
+      finalBuilder.append("\n\n");
+      catOptions.forEach((optionText, index) => {
+        if (index > 0) {
+          finalBuilder.append("\n\n");
+        }
+        finalBuilder.appendBlockquote(false, (inner) => {
+          inner.appendWithEntity(formatOptionBadge(index), "bold");
+          inner.append(` ${optionText}`);
+        });
+      });
+    }
+  }
+
+  const finalBuilt = finalBuilder.build(true);
+  const optionTarget = resolveOptionCallbackTarget(options);
+  const catKeyboard = catOptions && catOptions.length > 0
+    ? renderCatOptionsKeyboard(catOptions, optionTarget)
+    : null;
+  const combinedMarkup = combineInlineKeyboards(branchKeyboard, catKeyboard);
+  let keyboard: InlineKeyboard | null = null;
+  if (combinedMarkup) {
+    keyboard = new InlineKeyboard(combinedMarkup.inline_keyboard as never);
+  }
+
   const xuanxiang = xuanxiangExtraction.options
     ? {
       ...renderXuanxiangPanel(
@@ -586,11 +989,43 @@ export function renderTelegramResponse(
       options: xuanxiangExtraction.options,
     }
     : null;
-  return { text: withMvu.text, entities: withMvu.entities, keyboard, xuanxiang };
+
+  return {
+    text: finalBuilt.text,
+    entities: finalBuilt.entities,
+    keyboard,
+    xuanxiang,
+    catOptions,
+    panelStartOffset: panelStartOffset !== null && panelStartOffset < finalBuilt.text.length
+      ? panelStartOffset
+      : null,
+  };
+}
+
+function buildPanelAwareTextParts(rendered: TelegramResponseRender, maxLength: number): string[] {
+  if (rendered.text.length <= maxLength) {
+    return rendered.text ? [rendered.text] : [];
+  }
+
+  const panelOffset = rendered.panelStartOffset;
+  if (typeof panelOffset === "number" && panelOffset > 0 && panelOffset < rendered.text.length) {
+    const prose = rendered.text.slice(0, panelOffset).trimEnd();
+    const panel = rendered.text.slice(panelOffset).trimStart();
+    if (prose && panel && panel.length <= maxLength) {
+      const proseParts = splitTelegramText(prose, maxLength);
+      const lastProse = proseParts.at(-1);
+      if (lastProse && lastProse.length + 2 + panel.length <= maxLength) {
+        return [...proseParts.slice(0, -1), `${lastProse}\n\n${panel}`];
+      }
+      return [...proseParts, panel];
+    }
+  }
+
+  return splitTelegramText(rendered.text, maxLength);
 }
 
 export function splitTelegramResponse(rendered: TelegramResponseRender, maxLength = 3500): TelegramMessagePart[] {
-  const textParts = splitTelegramText(rendered.text, maxLength);
+  const textParts = buildPanelAwareTextParts(rendered, maxLength);
   let searchOffset = 0;
 
   return textParts.map((text) => {
@@ -598,18 +1033,20 @@ export function splitTelegramResponse(rendered: TelegramResponseRender, maxLengt
     const sourceEnd = sourceOffset + text.length;
     searchOffset = sourceEnd;
 
-    const entities = rendered.entities.flatMap((entity): MessageEntity[] => {
-      const entityStart = entity.offset;
-      const entityEnd = entity.offset + entity.length;
-      const clippedStart = Math.max(entityStart, sourceOffset);
-      const clippedEnd = Math.min(entityEnd, sourceEnd);
-      if (clippedStart >= clippedEnd) return [];
-      return [{
-        ...entity,
-        offset: clippedStart - sourceOffset,
-        length: clippedEnd - clippedStart,
-      }];
-    });
+    const entities = sortTelegramEntities(
+      rendered.entities.flatMap((entity): MessageEntity[] => {
+        const entityStart = entity.offset;
+        const entityEnd = entity.offset + entity.length;
+        const clippedStart = Math.max(entityStart, sourceOffset);
+        const clippedEnd = Math.min(entityEnd, sourceEnd);
+        if (clippedStart >= clippedEnd) return [];
+        return [{
+          ...entity,
+          offset: clippedStart - sourceOffset,
+          length: clippedEnd - clippedStart,
+        }];
+      }),
+    );
 
     return {
       text,
@@ -707,6 +1144,197 @@ export function renderLastTurn(details: LastTurnDetails | LastTurnView): string 
   }
 
   return lines.join("\n").trim();
+}
+
+function appendFormattedDialogueRecord(
+  builder: RichTextBuilder,
+  record: LatestDialogueRecord,
+  allowInteractiveButtons: boolean,
+): { keyboard: InlineKeyboard | null; xuanxiang: TelegramResponseRender["xuanxiang"]; panelStartOffset: number | null } {
+  builder.ensureParagraphBreak();
+  if (record.isUser) {
+    builder.appendWithEntity(`🧑 用户 ${record.speaker}：`, "bold");
+    builder.append("\n");
+    builder.appendWithEntity(record.text, "blockquote");
+    return { keyboard: null, xuanxiang: null, panelStartOffset: null };
+  }
+
+  builder.appendWithEntity(`💬 角色 ${record.speaker}：`, "bold");
+  builder.append("\n\n");
+  const rendered = renderTelegramResponse(record.text, null, {
+    optionCallbackTarget: allowInteractiveButtons
+      ? { kind: "msg", messageHash: record.messageId.slice(0, 10) }
+      : undefined,
+  });
+  const baseOffset = builder.length;
+  builder.appendRendered(rendered);
+  const panelStartOffset = typeof rendered.panelStartOffset === "number"
+    ? baseOffset + rendered.panelStartOffset
+    : null;
+  return {
+    keyboard: allowInteractiveButtons ? rendered.keyboard : null,
+    xuanxiang: allowInteractiveButtons ? rendered.xuanxiang : null,
+    panelStartOffset,
+  };
+}
+
+export function renderLatestDialogueRich(
+  characterName: string,
+  chatFile: string,
+  record: LatestDialogueRecord | null,
+): TelegramResponseRender {
+  const builder = new RichTextBuilder();
+  builder.appendBlockquote(false, (inner) => {
+    inner.appendWithEntity("📂 已切换会话", "bold");
+    inner.append(`\n角色：${characterName}\n会话：${normalizeChatFileName(chatFile)}`);
+  });
+
+  if (!record) {
+    builder.ensureParagraphBreak();
+    builder.append("上一条记录：\n未找到可用的对话记录。");
+    const built = builder.build(true);
+    return { text: built.text, entities: built.entities, keyboard: null, xuanxiang: null };
+  }
+
+  const tail = appendFormattedDialogueRecord(builder, record, true);
+  const built = builder.build(true);
+  return {
+    text: built.text,
+    entities: built.entities,
+    keyboard: tail.keyboard,
+    xuanxiang: tail.xuanxiang,
+    panelStartOffset: tail.panelStartOffset,
+  };
+}
+
+export function renderCurrentStateRich(
+  state: ActiveSession | null,
+  latestRecord: LatestDialogueRecord | null,
+  runtime?: CurrentRuntimeDisplayInfo,
+  bannerTitle?: string | null,
+): TelegramResponseRender {
+  if (!state || !state.activeCharacterAvatar || !state.activeCharacterName || !state.activeChatFile) {
+    return {
+      text: "当前还没有绑定角色和会话。请使用 /sync 一键同步酒馆当前对话，或使用 /chars 选择角色。",
+      entities: [],
+      keyboard: null,
+      xuanxiang: null,
+    };
+  }
+
+  const characterName = state.activeCharacterName;
+  const chatFile = state.activeChatFile;
+  const builder = new RichTextBuilder();
+  builder.appendBlockquote(false, (inner) => {
+    inner.appendWithEntity(bannerTitle || "📌 当前会话状态", "bold");
+    inner.append(`\n角色：${characterName}`);
+    inner.append(`\n会话：${normalizeChatFileName(chatFile)}`);
+    if (runtime?.promptMode) {
+      inner.append(`\n提示词模式：${formatPromptModeLabel(runtime.promptMode, runtime.relayOnline)}`);
+    }
+    if (runtime?.connectionProfile) {
+      inner.append(`\n连接配置：${runtime.connectionProfile}`);
+    }
+    if (runtime?.presetName) {
+      inner.append(`\n当前预设：${runtime.presetName}`);
+    }
+    const effectiveModel = state.activeModelOverride
+      ? `${state.activeModelOverride}（会话覆盖）`
+      : (runtime?.model ?? "ST 默认");
+    inner.append(`\n当前模型：${effectiveModel}`);
+  });
+
+  if (!latestRecord) {
+    builder.ensureParagraphBreak();
+    builder.append("上一条记录：\n未找到可用的对话记录。");
+    const built = builder.build(true);
+    return { text: built.text, entities: built.entities, keyboard: null, xuanxiang: null };
+  }
+
+  const tail = appendFormattedDialogueRecord(builder, latestRecord, true);
+  const built = builder.build(true);
+  return {
+    text: built.text,
+    entities: built.entities,
+    keyboard: tail.keyboard,
+    xuanxiang: tail.xuanxiang,
+    panelStartOffset: tail.panelStartOffset,
+  };
+}
+
+export function renderLastTurnRich(details: LastTurnDetails | LastTurnView): TelegramResponseRender {
+  const view = details as Partial<LastTurnView>;
+  const tail: LastTurnTail = view.tail
+    ?? (details.assistantMessage ? "completed" : details.userMessage ? "awaiting_reply" : "empty");
+
+  const builder = new RichTextBuilder();
+  builder.appendWithEntity("📌 最后一轮", "bold");
+  builder.append("\n\n");
+
+  let keyboard: InlineKeyboard | null = null;
+  let xuanxiang: TelegramResponseRender["xuanxiang"] = null;
+  let panelStartOffset: number | null = null;
+
+  const appendTurnRich = (
+    turn: LastTurnDetails,
+    labelEmptyReply: string | null,
+    allowInteractiveButtons: boolean,
+  ) => {
+    if (turn.userMessage) {
+      builder.ensureParagraphBreak();
+      builder.appendWithEntity(`🧑 用户 ${turn.userMessage.speaker}：`, "bold");
+      builder.append("\n");
+      builder.appendWithEntity(turn.userMessage.text, "blockquote");
+    }
+    if (turn.assistantMessage) {
+      const assistantTail = appendFormattedDialogueRecord(builder, turn.assistantMessage, allowInteractiveButtons);
+      keyboard = assistantTail.keyboard;
+      xuanxiang = assistantTail.xuanxiang;
+      panelStartOffset = assistantTail.panelStartOffset;
+    } else if (labelEmptyReply) {
+      builder.ensureParagraphBreak();
+      builder.append(labelEmptyReply);
+    }
+  };
+
+  switch (tail) {
+    case "empty":
+      builder.append("当前会话还没有可查看的尾部对话。");
+      break;
+    case "completed":
+      builder.appendWithEntity("状态：✅ 已完成", "bold");
+      appendTurnRich(details, null, true);
+      break;
+    case "awaiting_reply":
+      builder.appendWithEntity("状态：⏳ 用户消息还没有角色回复（没有结果可显示）", "bold");
+      appendTurnRich(details, "角色：（还没有回复）", false);
+      break;
+    case "blank_reply":
+    case "blank_user": {
+      const what = tail === "blank_reply" ? "一条空的角色消息（这次生成没有可用回复）" : "一条空的用户消息";
+      builder.appendWithEntity(`状态：⚠️ 尾部是${what}，不是有效结果。`, "bold");
+      if (details.userMessage) {
+        appendTurnRich(details, "角色：（空，没有可用回复）", false);
+      } else if (view.earlierTurn && (view.earlierTurn.userMessage || view.earlierTurn.assistantMessage)) {
+        builder.ensureParagraphBreak();
+        builder.append("下面是更早的一轮，不是这次的结果：");
+        appendTurnRich(view.earlierTurn, null, false);
+      } else {
+        builder.ensureParagraphBreak();
+        builder.append("更早没有可显示的对话。");
+      }
+      break;
+    }
+  }
+
+  const built = builder.build(true);
+  return {
+    text: built.text,
+    entities: built.entities,
+    keyboard,
+    xuanxiang,
+    panelStartOffset,
+  };
 }
 
 export function renderUndoResult(details: LastTurnDetails): string {

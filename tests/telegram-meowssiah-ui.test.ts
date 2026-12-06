@@ -1,0 +1,392 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AppServices } from "../src/plugin/build-services";
+import { GenerationRegistry } from "../src/core/services/generation-registry";
+import { registerHandlers, type BotInstanceContext } from "../src/delivery/telegram/handlers";
+import {
+  decodeCatOptionCallback,
+  extractCatOptions,
+  formatOptionButtonLabel,
+} from "../src/delivery/telegram/cat-options";
+import {
+  formatStreamingPreview,
+  renderCurrentStateRich,
+  renderLastTurnRich,
+  renderTelegramResponse,
+  splitTelegramResponse,
+  stripReplyMarkupForPreview,
+} from "../src/delivery/telegram/render";
+
+const SAMPLE_MEOWSSIAH_REPLY = [
+  "<think_nya~>",
+  "先回顾历史设定喵，确认 &lt;&#8203;game&gt; 正文节奏和三楼露台伏笔喵~",
+  "</think_nya~>",
+  "<game>",
+  "『2024年-10月19日-星期六–09,46-204号房一楼超大沙发-晨光晴朗』",
+  "",
+  "阳光顺着落地窗洒进来，电话那头传来一句『喂，听得到吗？』。",
+  "",
+  "<details><summary>内心-真昼</summary>",
+  "只要安澜靠过来，心跳就会不自觉加快呢。",
+  "</details>",
+  "",
+  "<thought>不能被她们看出自己在害羞。</thought>",
+  "",
+  "---",
+  "",
+  "『2024年-10月19日-星期六–09,54-204号房三楼顶楼露台泳池畔-晴空万里』",
+  "",
+  "微风拂过温水泳池，草莓与香草奶油的甜香弥漫开来。",
+  "</game>",
+  "",
+  "<background>",
+  "与此同时，一楼扫地机器人正在安静巡航清洁地毯。",
+  "</background>",
+  "",
+  "<options>",
+  "<option>🍓先低头一口咬住结女递到嘴边的奶油草莓，顺手舔掉她指尖蹭到的一点白奶油，再挽起裤腿坐到结女和沙季中间把脚伸进温水里：「真昼不用回二楼，直接坐我身后的躺椅上脱连裤袜就行。」</option>",
+  "<option>🥰先走过去把真昼按坐在泳池边的藤编遮阳躺椅上，蹲下身帮她把百褶长裙下的白色连裤袜从腰际褪下来，再去吃结女和沙季手里的草莓：「跑下楼多费劲，男闺蜜直接提供脱袜子服务。」</option>",
+  "<option>😏挽起裤腿直接坐在结女和沙季中间的池沿上，左边就着沙季的银叉咬下草莓，右边张嘴接住结女喂过来的大草莓，再用湿漉漉的脚掌在水下贴住她们俩的脚背。</option>",
+  "</options>",
+  "",
+  "<summary>",
+  "- 【时空与在场】：2024年10月19日周六09:54，204号房三楼露台，四人都在场。",
+  "- 【本轮事件链】：全员上三楼露台准备泡脚吃奶油草莓。",
+  "</summary>",
+  "",
+  "<comment>",
+  "喵呼呼~ 主人这波露台晒太阳太甜啦喵！快选一条回应奖励小猫草莓味小鱼干喵~ 🍓🐟✨",
+  "</comment>",
+].join("\n");
+
+function assertValidTelegramEntities(text: string, entities: Array<{ type: string; offset: number; length: number }>) {
+  for (let index = 0; index < entities.length; index += 1) {
+    const entity = entities[index]!;
+    expect(entity.offset).toBeGreaterThanOrEqual(0);
+    expect(entity.length).toBeGreaterThan(0);
+    expect(entity.offset + entity.length).toBeLessThanOrEqual(text.length);
+    // Verify neither boundary splits a UTF-16 surrogate pair
+    const startPrev = entity.offset > 0 ? text.charCodeAt(entity.offset - 1) : 0;
+    expect(startPrev >= 0xd800 && startPrev <= 0xdbff).toBe(false);
+    const endIdx = entity.offset + entity.length;
+    const endPrev = endIdx > 0 && endIdx < text.length ? text.charCodeAt(endIdx - 1) : 0;
+    expect(endPrev >= 0xd800 && endPrev <= 0xdbff).toBe(false);
+
+    if (index > 0) {
+      const prev = entities[index - 1]!;
+      const ordered = prev.offset < entity.offset || (prev.offset === entity.offset && prev.length >= entity.length);
+      expect(ordered).toBe(true);
+    }
+  }
+}
+
+describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", () => {
+  it("cleans all Meowssiah XML tags and builds native collapsible cards + option buttons", () => {
+    const rendered = renderTelegramResponse(SAMPLE_MEOWSSIAH_REPLY, null, {
+      xuanxiangCallbackId: "88",
+    });
+
+    // Zero raw XML tag leakage outside unescaped thinking reference
+    const bodyAfterThinking = rendered.text.slice(rendered.text.indexOf("📍"));
+    expect(bodyAfterThinking).not.toContain("<game>");
+    expect(bodyAfterThinking).not.toContain("</game>");
+    for (const rawTag of [
+      "<think_nya", "</think_nya",
+      "<options>", "</options>",
+      "<option>", "</option>",
+      "<summary>", "</summary>",
+      "<comment>", "</comment>",
+      "<background>", "</background>",
+      "<details>", "</details>",
+      "<thought>", "</thought>",
+      "&#8203;",
+    ]) {
+      expect(rendered.text).not.toContain(rawTag);
+    }
+
+    // Escaped tag inside think_nya is unescaped cleanly
+    expect(rendered.text).toContain("确认 <game> 正文节奏");
+    // Ensure paragraph break separates inner_thought blockquote from subsequent scene banner blockquote
+    expect(rendered.text).toContain("不能被她们看出自己在害羞。\n\n📍 2024年-10月19日-星期六–09,54");
+    // Scene banners become 📍 cards while normal 『...』 dialogue remains intact
+    expect(rendered.text).toContain("📍 2024年-10月19日-星期六–09,46-204号房一楼超大沙发-晨光晴朗");
+    expect(rendered.text).toContain("电话那头传来一句『喂，听得到吗？』。");
+    expect(rendered.text).not.toContain("\n---\n");
+
+    // Collapsible headers & option header present
+    expect(rendered.text).toContain("🐾 小猫思考（点击展开）");
+    expect(rendered.text).toContain("💭 内心-真昼（点击展开）");
+    expect(rendered.text).toContain("💭 内心独白");
+    expect(rendered.text).toContain("🎬 幕后剧情（点击展开）");
+    expect(rendered.text).toContain("🐾 小猫悄悄话（点击展开）");
+    expect(rendered.text).toContain("📖 剧情场记卡（点击展开）");
+    expect(rendered.text).toContain("• 【时空与在场】：");
+    expect(rendered.text).toContain("🎯 请选择行动回应");
+    expect(rendered.text).toContain("① 🍓先低头一口咬住结女递到嘴边的奶油草莓");
+    expect(rendered.text).toContain("② 🥰先走过去把真昼按坐在泳池边的藤编遮阳躺椅上");
+    expect(rendered.text).toContain("③ 😏挽起裤腿直接坐在结女和沙季中间的池沿上");
+
+    assertValidTelegramEntities(rendered.text, rendered.entities);
+
+    // Verify Summary bold inner entity maps to exact substring
+    const boldTexts = rendered.entities
+      .filter((e) => e.type === "bold")
+      .map((e) => rendered.text.slice(e.offset, e.offset + e.length));
+    expect(boldTexts).toContain("【时空与在场】");
+    expect(boldTexts).toContain("①");
+    expect(boldTexts).toContain("②");
+    expect(boldTexts).toContain("③");
+
+    // Verify 3 single-row compact callback buttons (< 64 bytes each)
+    const rows = rendered.keyboard?.inline_keyboard ?? [];
+    expect(rows).toHaveLength(3);
+    const callbacks = rows.map((row) => (row[0] as { text: string; callback_data: string }).callback_data);
+    expect(callbacks).toEqual(["opt:t:88:0", "opt:t:88:1", "opt:t:88:2"]);
+    for (const cb of callbacks) {
+      expect(Buffer.byteLength(cb, "utf8")).toBeLessThanOrEqual(64);
+    }
+  });
+
+  it("truncates emoji-prefixed option button labels without splitting UTF-16 surrogate pairs", () => {
+    const label = formatOptionButtonLabel(0, "🍓🥰😏😈🥺" + "超长选项内容测试".repeat(5), 10);
+    expect(label.startsWith("① 🍓🥰😏😈🥺")).toBe(true);
+    expect(label.endsWith("…")).toBe(true);
+    // Ensure valid UTF-16 (no lone surrogates)
+    expect(Buffer.from(label, "utf8").toString("utf8")).toBe(label);
+    expect(decodeCatOptionCallback("opt:m:9f8e7d6c5b:2")).toEqual({
+      target: { kind: "msg", messageHash: "9f8e7d6c5b" },
+      optionIndex: 2,
+    });
+  });
+
+  it("keeps the bottom Oracle panel intact across multi-chunk message splits", () => {
+    const longStory = `<game>\n${"这是一段描写细腻的日常剧情段落，阳光洒在露台木地板上。\n\n".repeat(90)}</game>\n`
+      + `<comment>猫猫点评喵~</comment>\n`
+      + `<summary>- 【时空与在场】：露台</summary>\n`
+      + `<options><option>🍓选项一</option><option>🥰选项二</option></options>`;
+
+    const rendered = renderTelegramResponse(longStory, null, { xuanxiangCallbackId: "15" });
+    const parts = splitTelegramResponse(rendered, 1800);
+    expect(parts.length).toBeGreaterThanOrEqual(2);
+
+    const lastPart = parts.at(-1)!;
+    // Entire bottom panel stays together in the final message chunk
+    expect(lastPart.text).toContain("🐾 小猫悄悄话（点击展开）");
+    expect(lastPart.text).toContain("📖 剧情场记卡（点击展开）");
+    expect(lastPart.text).toContain("🎯 请选择行动回应");
+    expect(lastPart.text).toContain("① 🍓选项一");
+
+    for (const part of parts) {
+      assertValidTelegramEntities(part.text, part.entities ?? []);
+    }
+  });
+
+  it("cleans streaming previews and session list previews without leaking XML tags", () => {
+    const thinkingStream = "<think_nya~>正在思考接下来的草莓剧情&lt;&#8203;game&gt;走向";
+    const thinkingPreview = formatStreamingPreview(thinkingStream);
+    expect(thinkingPreview).toContain("🐾 小猫正在思考构思中…");
+    expect(thinkingPreview).toContain("正在思考接下来的草莓剧情<game>走向");
+    expect(thinkingPreview).not.toContain("<think_nya");
+
+    const tailPanelStream = "<game>\n『2024年-10月19日-星期六–09,46-客厅』\n\n正文内容正在输出。\n</game>\n<options><option>🍓半截选项";
+    const tailPreview = formatStreamingPreview(tailPanelStream);
+    expect(tailPreview).toContain("📍 2024年-10月19日-星期六–09,46-客厅");
+    expect(tailPreview).toContain("正文内容正在输出。");
+    expect(tailPreview).toContain("✨ 正在整理神谕手札与行动选项…");
+    expect(tailPreview).not.toContain("<options>");
+    expect(tailPreview).not.toContain("<game>");
+
+    const strippedPreview = stripReplyMarkupForPreview(SAMPLE_MEOWSSIAH_REPLY);
+    expect(strippedPreview).not.toContain("<game>");
+    expect(strippedPreview).not.toContain("<options>");
+  });
+
+  it("renders clickable option buttons in /sync, /now, and /last rich views and dispatches full option text on click", async () => {
+    const messageId = "9f8e7d6c5b11223344556677889900aabbccddee";
+    const latestRecord = {
+      messageId,
+      turnId: "turn-9",
+      speaker: "204号房·三位一体",
+      text: SAMPLE_MEOWSSIAH_REPLY,
+      sendDate: "2026-12-06T15:09:11.655Z",
+      isUser: false,
+    };
+
+    const syncRender = renderCurrentStateRich(
+      {
+        accountId: "handle:default-user",
+        activeCharacterAvatar: "204.png",
+        activeCharacterName: "204号房·三位一体",
+        activeChatFile: "204-chat",
+        activeModelOverride: null,
+        compressionModelOverride: null,
+        currentModel: null,
+        updatedAt: "2026-12-06T15:10:00.000Z",
+      },
+      latestRecord,
+      {
+        promptMode: "web",
+        relayOnline: true,
+        connectionProfile: "custom",
+        presetName: "Meowssiah-2.0.0",
+        model: "claude-sonnet-4-6",
+      },
+      "✅ 已同步到酒馆当前会话",
+    );
+
+    expect(syncRender.keyboard?.inline_keyboard.map((r) => (r[0] as any).callback_data)).toEqual([
+      "opt:m:9f8e7d6c5b:0",
+      "opt:m:9f8e7d6c5b:1",
+      "opt:m:9f8e7d6c5b:2",
+    ]);
+
+    const lastRender = renderLastTurnRich({
+      tail: "completed",
+      userMessage: {
+        messageId: "u1",
+        turnId: "turn-9",
+        speaker: "陆安澜",
+        text: "上一句行动",
+        sendDate: "2026-12-06T15:07:00.000Z",
+        isUser: true,
+      },
+      assistantMessage: latestRecord,
+      earlierTurn: null,
+    });
+    expect(lastRender.keyboard?.inline_keyboard).toHaveLength(3);
+
+    // Wire real handler callback_query:data and verify clicking opt:m:9f8e7d6c5b:1 sends full Option 2 prose
+    let callbackHandler: ((ctx: any) => Promise<void>) | null = null;
+    const bot = {
+      command: vi.fn(),
+      on: vi.fn((event: string, handler: (ctx: any) => Promise<void>) => {
+        if (event === "callback_query:data") callbackHandler = handler;
+      }),
+    };
+
+    const sentReplies: Array<{ text: string; options: any }> = [];
+    const sender = {
+      reply: vi.fn(async (_c: unknown, text: string, options?: any) => {
+        sentReplies.push({ text, options });
+        return { message_id: 500 + sentReplies.length };
+      }),
+      sendText: vi.fn(async (_c: unknown, _chat: number, text: string, options?: any) => {
+        sentReplies.push({ text, options });
+        return { message_id: 600 + sentReplies.length };
+      }),
+      editText: vi.fn(async () => undefined),
+      deleteMessage: vi.fn(async () => undefined),
+      isDegraded: vi.fn(() => false),
+      markRoundCompleted: vi.fn(),
+    };
+
+    let resolveSendText = "";
+    const sendMessageStream = vi.fn(async (params: { text: string }) => {
+      resolveSendText = params.text;
+      return {
+        replyText: "<game>下一轮新剧情正文。</game>",
+        mvuStatus: null,
+        latestRecord: {
+          messageId: "next-msg-id",
+          turnId: "turn-10",
+          speaker: "204号房·三位一体",
+          text: "<game>下一轮新剧情正文。</game>",
+          sendDate: "2026-12-06T15:12:00.000Z",
+          isUser: false,
+        },
+      };
+    });
+
+    const session = {
+      activeCharacterAvatar: "204.png",
+      activeCharacterName: "204号房·三位一体",
+      activeChatFile: "204-chat",
+      activeModelOverride: null,
+    };
+    const deps = {
+      accountConfigService: {
+        isTelegramUserAllowed: vi.fn(() => true),
+        linkTelegramIdentity: vi.fn(),
+        getPromptMode: vi.fn(() => "web"),
+      },
+      sessionService: {
+        getActiveSession: vi.fn(() => session),
+        requireActiveSession: vi.fn(() => session),
+      },
+      stClient: {
+        getLatestDialogueRecord: vi.fn(async () => latestRecord),
+      },
+      conversationService: {
+        sendMessageStream,
+      },
+      generationRegistry: new GenerationRegistry(),
+      repositories: {
+        turnRepository: {
+          findTelegramSendByMessage: vi.fn(() => null),
+          createTurnRecord: vi.fn(() => 301),
+          getTurnRecordById: vi.fn(() => ({ id: 301, externalRefs: {} })),
+          updateTurnExternalRefs: vi.fn(),
+          updateTurnRecord: vi.fn(),
+        },
+      },
+    } as unknown as AppServices;
+
+    const botCtx = {
+      accountId: "handle:default-user",
+      config: {
+        pageSize: 8,
+        tgStreamMinRenderIntervalMs: 1000,
+        tgStreamMinDeltaChars: 200,
+        tgStreamFirstRenderMinChars: 100,
+        tgStreamHardChunkSize: 3200,
+        tgStreamProgressSingleMessageOnly: true,
+        tgDisableProgressWhenDegraded: true,
+      },
+      sender,
+    } as unknown as BotInstanceContext;
+
+    registerHandlers(bot as never, deps, botCtx);
+    expect(callbackHandler).not.toBeNull();
+
+    const answerCallbackQuery = vi.fn(async () => undefined);
+    const editMessageReplyMarkup = vi.fn(async () => undefined);
+    await callbackHandler!({
+      from: { id: 777 },
+      chat: { id: 888 },
+      callbackQuery: {
+        id: "cb-1",
+        data: "opt:m:9f8e7d6c5b:1",
+        message: { message_id: 222 },
+      },
+      answerCallbackQuery,
+      editMessageReplyMarkup,
+    });
+
+    // Wait one tick for detached send run
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const expectedOptions = extractCatOptions(SAMPLE_MEOWSSIAH_REPLY).options!;
+    expect(answerCallbackQuery).toHaveBeenCalledWith({ text: "已选择回应 ②" });
+    expect(editMessageReplyMarkup).toHaveBeenCalled();
+    expect(resolveSendText).toBe(expectedOptions[1]);
+    expect(sentReplies[0]?.text).toContain("🎯 已选择回应 ②");
+    expect(sentReplies[0]?.text).toContain(expectedOptions[1]!);
+
+    // Clicking a stale hash when ST moved forward is rejected safely
+    const staleAnswer = vi.fn(async () => undefined);
+    await callbackHandler!({
+      from: { id: 777 },
+      chat: { id: 888 },
+      callbackQuery: {
+        id: "cb-2",
+        data: "opt:m:0000000000:0",
+        message: { message_id: 222 },
+      },
+      answerCallbackQuery: staleAnswer,
+      editMessageReplyMarkup,
+    });
+    expect(staleAnswer).toHaveBeenCalledWith({
+      text: "这个选项已不是最新一轮，请发送 /sync 获取最新选项",
+    });
+    expect(sendMessageStream).toHaveBeenCalledTimes(1);
+  });
+});

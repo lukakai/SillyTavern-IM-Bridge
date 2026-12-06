@@ -23,11 +23,11 @@ import {
   renderGreetingSelection,
   renderCompressProgress,
   renderCompressResult,
-  renderCurrentState,
+  renderCurrentStateRich,
   renderHelp,
   renderHistoryPage,
-  renderLastTurn,
-  renderLatestDialogue,
+  renderLastTurnRich,
+  renderLatestDialogueRich,
   renderModelPage,
   renderProviderModelPage,
   renderProviderPage,
@@ -36,6 +36,7 @@ import {
   renderUndoResults,
   splitTelegramResponse,
   splitTelegramText,
+  type TelegramResponseRender,
 } from "./render";
 import { StreamRenderer } from "./stream-renderer";
 import {
@@ -62,6 +63,13 @@ import {
   renderXuanxiangPanel,
   type StoredXuanxiang,
 } from "./xuanxiang";
+import {
+  createStoredCatOptions,
+  decodeCatOptionCallback,
+  decodeStoredCatOptions,
+  extractCatOptions,
+  formatOptionBadge,
+} from "./cat-options";
 import {
   renderWorldBookChangePreview,
   renderWorldBookEntriesPage,
@@ -359,7 +367,7 @@ async function createNewChat(
   const created = await deps.characterService.createChatFromCharacter(state.activeCharacterAvatar, openingIndex);
   deps.sessionService.setActiveSession(accountId, created.avatar, created.characterName, created.fileId);
   const latestRecord = await deps.stClient.getLatestDialogueRecord(created.avatar, created.fileId);
-  await replyLongText(ctx, botCtx, renderLatestDialogue(created.characterName, created.fileId, latestRecord));
+  await replyRenderedResponse(ctx, botCtx, renderLatestDialogueRich(created.characterName, created.fileId, latestRecord));
 }
 
 async function replyHistory(ctx: BotContext, deps: AppServices, accountId: string, botCtx: BotInstanceContext, page = 0): Promise<void> {
@@ -542,7 +550,7 @@ async function executeSyncToLatestStSession(
   const header = relayRefreshed
     ? "✅ 已刷新网页中继配置，并同步到酒馆当前会话"
     : "✅ 已同步到酒馆当前会话";
-  await replyLongText(ctx, botCtx, `${header}\n\n${renderCurrentState(state, latestRecord, runtime)}`);
+  await replyRenderedResponse(ctx, botCtx, renderCurrentStateRich(state, latestRecord, runtime, header));
 }
 
 async function replyGlobalProfiles(
@@ -608,6 +616,30 @@ async function replyLongText(ctx: BotContext, botCtx: BotInstanceContext, text: 
   const parts = splitTelegramText(text);
   for (const part of parts) {
     await replyText(ctx, botCtx, part, options);
+  }
+}
+
+async function replyRenderedResponse(
+  ctx: BotContext,
+  botCtx: BotInstanceContext,
+  rendered: TelegramResponseRender,
+): Promise<void> {
+  const chunkSize = botCtx.config.tgStreamHardChunkSize ?? 3500;
+  const parts = splitTelegramResponse(rendered, chunkSize);
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]!;
+    const isLast = index === parts.length - 1;
+    await botCtx.sender.reply(ctx, part.text, {
+      entities: part.entities,
+      replyMarkup: isLast && rendered.keyboard ? rendered.keyboard : undefined,
+      priority: "normal",
+    });
+  }
+  if (rendered.xuanxiang) {
+    await botCtx.sender.reply(ctx, rendered.xuanxiang.text, {
+      replyMarkup: rendered.xuanxiang.keyboard ?? undefined,
+      priority: "normal",
+    });
   }
 }
 
@@ -1122,6 +1154,17 @@ function storedXuanxiangBySwipe(
   return result;
 }
 
+function storedCatOptionsBySwipe(
+  externalRefs: Record<string, unknown>,
+  swipeIndex: number,
+  swipeCount: number,
+): Array<string[] | null> {
+  const source = Array.isArray(externalRefs.catOptionsBySwipe) ? externalRefs.catOptionsBySwipe : [];
+  const result = Array.from({ length: swipeCount }, (_, index) => decodeStoredCatOptions(source[index]));
+  if (!result[swipeIndex]) result[swipeIndex] = decodeStoredCatOptions(externalRefs.catOptions);
+  return result;
+}
+
 async function renderSelectedSwipe(params: {
   ctx: BotContext;
   botCtx: BotInstanceContext;
@@ -1476,10 +1519,15 @@ async function executeSendRun(params: {
     generationCompleted = true;
 
     const xuanxiang = createStoredXuanxiang(result.replyText);
+    const catOptions = createStoredCatOptions(result.replyText);
     if (turnRecordId) {
       const pendingTurn = turns.getTurnRecordById(turnRecordId);
       if (pendingTurn) {
-        turns.updateTurnExternalRefs(turnRecordId, { ...pendingTurn.externalRefs, xuanxiang });
+        turns.updateTurnExternalRefs(turnRecordId, {
+          ...pendingTurn.externalRefs,
+          xuanxiang,
+          catOptions,
+        });
       }
     }
     await renderer.onDone(result.replyText, result.mvuStatus);
@@ -1500,6 +1548,8 @@ async function executeSendRun(params: {
           xuanxiang,
           xuanxiangBySwipe: [xuanxiang],
           xuanxiangMessageId: renderer.getXuanxiangMessageId(),
+          catOptions,
+          catOptionsBySwipe: [catOptions],
           swipeIndex: 0,
           swipeCount: 1,
           swipeControlMessageId: renderer.getSwipeControlMessageId(),
@@ -1549,10 +1599,11 @@ async function finishSendRunWithError(params: {
         latest = null;
       }
       const xuanxiang = createStoredXuanxiang(error.partialText);
+      const catOptions = createStoredCatOptions(error.partialText);
       if (streamRenderer) {
         await streamRenderer.onDone(error.partialText, null);
       } else {
-        await replyLongText(ctx, botCtx, error.partialText);
+        await replyRenderedResponse(ctx, botCtx, renderTelegramResponse(error.partialText));
       }
       if (turnRecordId) {
         const pending = turns.getTurnRecordById(turnRecordId);
@@ -1569,6 +1620,8 @@ async function finishSendRunWithError(params: {
             xuanxiang,
             xuanxiangBySwipe: [xuanxiang],
             xuanxiangMessageId: streamRenderer?.getXuanxiangMessageId() ?? null,
+            catOptions,
+            catOptionsBySwipe: [catOptions],
             swipeIndex: 0,
             swipeCount: 1,
             swipeControlMessageId: streamRenderer?.getSwipeControlMessageId() ?? null,
@@ -2089,7 +2142,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       buildCurrentRuntimeDisplay(accountId, deps),
     ]);
 
-    await replyLongText(ctx, botCtx, renderCurrentState(state, latestRecord, runtime));
+    await replyRenderedResponse(ctx, botCtx, renderCurrentStateRich(state, latestRecord, runtime));
   });
 
   bot.command("last", async (ctx) => {
@@ -2110,7 +2163,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       avatar: state.activeCharacterAvatar!,
       chatFile: state.activeChatFile!,
     });
-    await replyLongText(ctx, botCtx, renderLastTurn(details));
+    await replyRenderedResponse(ctx, botCtx, renderLastTurnRich(details));
   });
 
   bot.command("undo", async (ctx) => {
@@ -2328,6 +2381,9 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         const bySwipe = storedXuanxiangBySwipe(latestTurn.externalRefs, oldIndex, result.swipeCount);
         const xuanxiang = createStoredXuanxiang(result.replyText);
         bySwipe[result.swipeIndex] = xuanxiang;
+        const catBySwipe = storedCatOptionsBySwipe(latestTurn.externalRefs, oldIndex, result.swipeCount);
+        const catOptions = createStoredCatOptions(result.replyText);
+        catBySwipe[result.swipeIndex] = catOptions;
         const display = await renderSelectedSwipe({
           ctx,
           botCtx,
@@ -2357,6 +2413,8 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
             xuanxiang,
             xuanxiangBySwipe: bySwipe,
             xuanxiangMessageId: display.xuanxiangMessageId,
+            catOptions,
+            catOptionsBySwipe: catBySwipe,
           },
         });
       } catch (error) {
@@ -2718,6 +2776,9 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
           const bySwipe = storedXuanxiangBySwipe(turn.externalRefs, currentIndex, result.swipeCount);
           const selectedXuanxiang = bySwipe[result.swipeIndex] ?? createStoredXuanxiang(result.replyText);
           bySwipe[result.swipeIndex] = selectedXuanxiang;
+          const catBySwipe = storedCatOptionsBySwipe(turn.externalRefs, currentIndex, result.swipeCount);
+          const selectedCatOptions = catBySwipe[result.swipeIndex] ?? createStoredCatOptions(result.replyText);
+          catBySwipe[result.swipeIndex] = selectedCatOptions;
           const display = await renderSelectedSwipe({
             ctx,
             botCtx,
@@ -2741,6 +2802,8 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
             xuanxiang: selectedXuanxiang,
             xuanxiangBySwipe: bySwipe,
             xuanxiangMessageId: display.xuanxiangMessageId,
+            catOptions: selectedCatOptions,
+            catOptionsBySwipe: catBySwipe,
           });
         } catch (error) {
           await replyText(ctx, botCtx, `切换备选失败：${error instanceof Error ? error.message : String(error)}`, { priority: "critical" });
@@ -2814,6 +2877,9 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
           const bySwipe = storedXuanxiangBySwipe(turn.externalRefs, currentIndex, result.swipeCount);
           const selectedXuanxiang = createStoredXuanxiang(result.replyText);
           bySwipe[result.swipeIndex] = selectedXuanxiang;
+          const catBySwipe = storedCatOptionsBySwipe(turn.externalRefs, currentIndex, result.swipeCount);
+          const selectedCatOptions = createStoredCatOptions(result.replyText);
+          catBySwipe[result.swipeIndex] = selectedCatOptions;
           const display = await renderSelectedSwipe({
             ctx,
             botCtx,
@@ -2843,6 +2909,8 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
               xuanxiang: selectedXuanxiang,
               xuanxiangBySwipe: bySwipe,
               xuanxiangMessageId: display.xuanxiangMessageId,
+              catOptions: selectedCatOptions,
+              catOptionsBySwipe: catBySwipe,
             },
           });
         } catch (error) {
@@ -2975,6 +3043,129 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
             selectionMessage.message_id,
           );
         }
+      } finally {
+        activeSwipeOperations.delete(operationKey);
+      }
+      return;
+    }
+
+    if (data.startsWith("opt:")) {
+      const decoded = decodeCatOptionCallback(data);
+      const chatId = ctx.chat?.id;
+      const callbackMessageId = ctx.callbackQuery.message?.message_id;
+      if (!decoded || !chatId) {
+        await ctx.answerCallbackQuery({ text: "这个选项已经失效" });
+        return;
+      }
+
+      const active = deps.sessionService.getActiveSession(accountId);
+      if (!active?.activeCharacterAvatar || !active.activeCharacterName || !active.activeChatFile) {
+        await ctx.answerCallbackQuery({ text: "当前没有绑定会话，请先使用 /sync 或 /chars" });
+        return;
+      }
+      const activeSessionKey = buildSessionKey(active.activeCharacterAvatar, active.activeChatFile);
+      const operationKey = swipeOperationKey(accountId, active.activeCharacterAvatar, active.activeChatFile);
+      if (activeSwipeOperations.has(operationKey) || deps.generationRegistry.hasActive(accountId, activeSessionKey)) {
+        await ctx.answerCallbackQuery({ text: "当前回复正在处理，请稍后再点" });
+        return;
+      }
+      activeSwipeOperations.add(operationKey);
+
+      try {
+        let selectedText: string | null = null;
+        if (decoded.target.kind === "turn") {
+          const turn = deps.repositories.turnRepository.getTurnRecordById(decoded.target.recordId);
+          const latestTurn = getLatestTelegramTurn(
+            deps,
+            accountId,
+            String(chatId),
+            active.activeCharacterAvatar,
+            active.activeChatFile,
+          );
+          const expectedControlMsgId = Number(turn?.externalRefs.swipeControlMessageId ?? 0);
+          if (
+            !turn
+            || turn.accountId !== accountId
+            || turn.channel !== "telegram"
+            || turn.status !== "completed"
+            || turn.revokedAt
+            || turn.sessionKey !== activeSessionKey
+            || String(turn.externalRefs.chatId ?? "") !== String(chatId)
+            || latestTurn?.id !== turn.id
+            || (expectedControlMsgId > 0 && callbackMessageId && expectedControlMsgId !== callbackMessageId)
+          ) {
+            await ctx.answerCallbackQuery({ text: "这个选项已失效，请使用最新回复下方的选项" });
+            return;
+          }
+
+          let liveLatest: Awaited<ReturnType<typeof deps.stClient.getLatestDialogueRecord>> = null;
+          if (typeof deps.stClient?.getLatestDialogueRecord === "function") {
+            liveLatest = await deps.stClient.getLatestDialogueRecord(
+              active.activeCharacterAvatar,
+              active.activeChatFile,
+            );
+            const expectedLatestMsgId = stringOrNull(turn.externalRefs.latestMessageId);
+            if (expectedLatestMsgId && liveLatest && liveLatest.messageId !== expectedLatestMsgId) {
+              await ctx.answerCallbackQuery({ text: "酒馆对话已在其他设备继续，请先发 /sync 同步最新一轮" });
+              return;
+            }
+          }
+
+          const storedOptions = decodeStoredCatOptions(turn.externalRefs.catOptions)
+            ?? (liveLatest && !liveLatest.isUser ? extractCatOptions(liveLatest.text).options : null);
+          selectedText = storedOptions?.[decoded.optionIndex] ?? null;
+        } else {
+          const liveLatest = await deps.stClient.getLatestDialogueRecord(
+            active.activeCharacterAvatar,
+            active.activeChatFile,
+          );
+          if (!liveLatest || liveLatest.isUser) {
+            await ctx.answerCallbackQuery({ text: "当前最后一轮不是可选择的角色回复，请发送 /last 查看" });
+            return;
+          }
+          if (
+            decoded.target.kind === "msg"
+            && !liveLatest.messageId.toLowerCase().startsWith(decoded.target.messageHash)
+          ) {
+            await ctx.answerCallbackQuery({ text: "这个选项已不是最新一轮，请发送 /sync 获取最新选项" });
+            return;
+          }
+          const liveOptions = extractCatOptions(liveLatest.text).options;
+          selectedText = liveOptions?.[decoded.optionIndex] ?? null;
+        }
+
+        if (!selectedText) {
+          await ctx.answerCallbackQuery({ text: "未找到对应的行动选项，请发送 /sync 刷新" });
+          return;
+        }
+
+        const badge = formatOptionBadge(decoded.optionIndex);
+        await ctx.answerCallbackQuery({ text: `已选择回应 ${badge}` });
+        try {
+          await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+        } catch {
+          // Safe to ignore if Telegram cannot edit an older message's markup.
+        }
+
+        const headerLabel = `🎯 已选择回应 ${badge}`;
+        const confirmText = `${headerLabel}\n${selectedText}`;
+        const selectionMessage = await botCtx.sender.reply(ctx, confirmText, {
+          entities: [
+            { type: "bold", offset: 0, length: headerLabel.length },
+            { type: "blockquote", offset: headerLabel.length + 1, length: selectedText.length },
+          ],
+          priority: "normal",
+        });
+
+        await sendConversationText(
+          ctx,
+          deps,
+          botCtx,
+          userId,
+          selectedText,
+          `catopt:${ctx.callbackQuery.id}`,
+          selectionMessage.message_id,
+        );
       } finally {
         activeSwipeOperations.delete(operationKey);
       }
@@ -3141,7 +3332,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       const cleanChatId = chat.fileId.replace(/\.jsonl$/i, "");
       deps.sessionService.setActiveSession(accountId, result.avatar, result.characterName, cleanChatId);
       const latestRecord = await deps.stClient.getLatestDialogueRecord(result.avatar, cleanChatId);
-      await replyLongText(ctx, botCtx, renderLatestDialogue(result.characterName, cleanChatId, latestRecord));
+      await replyRenderedResponse(ctx, botCtx, renderLatestDialogueRich(result.characterName, cleanChatId, latestRecord));
       return;
     }
 
@@ -3171,7 +3362,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       const cleanChatFile = recent.chatFile.replace(/\.jsonl$/i, "");
       deps.sessionService.setActiveSession(accountId, recent.characterAvatar, recent.characterName, cleanChatFile);
       const latestRecord = await deps.stClient.getLatestDialogueRecord(recent.characterAvatar, cleanChatFile);
-      await replyLongText(ctx, botCtx, renderLatestDialogue(recent.characterName, cleanChatFile, latestRecord));
+      await replyRenderedResponse(ctx, botCtx, renderLatestDialogueRich(recent.characterName, cleanChatFile, latestRecord));
       return;
     }
 

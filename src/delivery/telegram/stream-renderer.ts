@@ -1,6 +1,12 @@
 ﻿import type { Context } from "grammy";
 import type { MvuStatusSnapshot } from "../../core/models/index";
-import { renderTelegramResponse, splitTelegramResponse, splitTelegramText, type TelegramMessagePart } from "./render";
+import {
+  formatStreamingPreview,
+  renderTelegramResponse,
+  splitTelegramResponse,
+  splitTelegramText,
+  type TelegramMessagePart,
+} from "./render";
 import { TelegramSender } from "./telegram-sender";
 import { combineInlineKeyboards, renderSwipeKeyboard } from "./swipe";
 
@@ -27,6 +33,7 @@ export class StreamRenderer {
   private readonly messageIds: number[];
   private readonly sentParts: string[];
   private lastRenderedText = "";
+  private lastRenderedPreview = "";
   private lastRenderAt = 0;
   private lastCommittedLength = 0;
   private readonly minRenderIntervalMs: number;
@@ -113,12 +120,18 @@ export class StreamRenderer {
       return;
     }
 
-    const parts = splitTelegramText(fullText, this.hardChunkSize);
-    const progressParts = this.progressSingleMessageOnly ? [parts[0] ?? fullText] : parts;
-    await this.applyParts(progressParts, "ephemeral", false, this.progressReplyMarkup);
+    const previewText = formatStreamingPreview(fullText);
     this.lastRenderedText = fullText;
     this.lastCommittedLength = fullText.length;
     this.lastRenderAt = Date.now();
+    if (!previewText || previewText === this.lastRenderedPreview) {
+      return;
+    }
+
+    const parts = splitTelegramText(previewText, this.hardChunkSize);
+    const progressParts = this.progressSingleMessageOnly ? [parts[0] ?? previewText] : parts;
+    await this.applyParts(progressParts, "ephemeral", false, this.progressReplyMarkup);
+    this.lastRenderedPreview = previewText;
   }
 
   private async renderFinal(fullText: string, mvuStatus: MvuStatusSnapshot | null): Promise<void> {
