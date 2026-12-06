@@ -16,6 +16,7 @@ SillyTavern server plugin: bridge ST chats to instant messaging channels (curren
 - 每条 Telegram 角色回复提供 SillyTavern Swipe 控件：可按需重新生成当前回复、追加最多 20 条备选，并用左右按钮切换；正文、生成元数据、MVU 快照和 `<xuanxiang>` 交互状态会随所选 Swipe 一起同步回酒馆。普通角色卡同样可用。
 - 支持编辑当前会话最新一轮的 Telegram 用户消息。编辑只同步到 SillyTavern 并保留当前回复，不会立即调用模型；随后点击“重新生成”或“生成备选”时，模型会使用编辑后的内容。更早的 Telegram 消息会被拒绝，避免历史定位和状态错位。
 - `/undo` 删除最后一轮，`/undo 2` 至 `/undo 10` 可一次回退多轮；批量操作会先验证历史数量，再一次写回聊天，数量不足时不会删除任何内容。
+- `/sync` 一键刷新网页中继配置，并自动读取酒馆当前激活角色（`active_character`）的最新对话切换过去；`/recent` 自动合并酒馆全局最新会话与 TG 历史会话（不再局限于曾在 TG 打开过的老档）；`/now` 实时展示当前提示词模式、连接配置、预设与模型。
 - `/recent` 在一键切换按钮之外显示会话消息数、最后更新时间和最后消息预览；单个角色的会话摘要只请求一次，某个角色读取失败时会保留基础列表。
 - `/health` 显示数据库、Telegram Bot 和网页中继状态；HTTP `GET /api/plugins/st-im-bridge/health` 提供相同的聚合状态，数据库不可用时返回 503，Bot 终止性错误返回 200 + `degraded`，避免无效重启循环。Bot 长轮询彻底退出时还会尽力向已授权用户发送一次告警；Token 失效或网络完全不可达时可能无法送达。
 - 新增 `/prompt web` 网页完整模式：Telegram 只提交生成任务，由一个已登录的 SillyTavern 浏览器页面调用原生 `Generate()`。因此会使用该页面当前的预设、世界书、Persona、Regex、生成拦截器及 MVU 等前端扩展；中继离线时明确报错，不会静默退回简化模式。

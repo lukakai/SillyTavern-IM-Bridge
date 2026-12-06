@@ -601,6 +601,28 @@ export class ConversationService {
       );
     }
 
+    if (
+      relayStatus?.online
+      && relayStatus.pendingJobs === 0
+      && relayStatus.activeJobs === 0
+      && relayStatus.settingsRev
+      && typeof this.stClient.getWorkspaceStatus === "function"
+      && typeof this.webRelayService.refreshPage === "function"
+    ) {
+      const workspace = await this.stClient.getWorkspaceStatus().catch(() => null);
+      if (workspace?.settingsRev && workspace.settingsRev !== relayStatus.settingsRev) {
+        throwIfAborted(params.signal);
+        console.log(JSON.stringify({
+          scope: "web_relay",
+          event: "auto_refresh_settings_drift",
+          accountId: params.accountId,
+          fromRev: relayStatus.settingsRev,
+          toRev: workspace.settingsRev,
+        }));
+        await this.webRelayService.refreshPage(params.accountId);
+      }
+    }
+
     const backupChat = await this.stClient.getChatMessages(params.avatar, params.chatFile);
     assertChatIntact(params.avatar, params.chatFile, backupChat);
     throwIfAborted(params.signal);

@@ -7,9 +7,11 @@
   MvuCardConfig,
   MvuRangeHint,
   StGenerationSettings,
+  StWorkspaceStatus,
   XuanxiangCardConfig,
   WorldBookEntry,
 } from "../../core/models/index";
+import { fnv1a32 } from "../../core/services/chat-reconcile";
 import { timestampToMillis, normalizeChatFileName } from "./st-chat-mapper";
 import { createStPayloadError } from "./st-errors";
 
@@ -254,6 +256,9 @@ export function decodeCharacterCard(payload: unknown, avatar: string): Character
   }
 
   const data = cardData(item);
+  const activeChat = typeof (item as any).chat === "string" && (item as any).chat.trim()
+    ? (item as any).chat.trim()
+    : (typeof data?.chat === "string" && data.chat.trim() ? data.chat.trim() : null);
   const linkedWorldBook = typeof data?.extensions?.world === "string"
     ? data.extensions.world.trim() || null
     : null;
@@ -276,6 +281,7 @@ export function decodeCharacterCard(payload: unknown, avatar: string): Character
     creatorNotes: typeof data?.creator_notes === "string" ? data.creator_notes : "",
     postHistoryInstructions: typeof data?.post_history_instructions === "string" ? data.post_history_instructions : "",
     depthPrompt: decodeDepthPrompt(data),
+    activeChat,
     linkedWorldBook,
     embeddedWorldBookName,
     worldBookEntries: decodeWorldBookEntries(data),
@@ -308,6 +314,105 @@ export function decodeChatMessages(payload: unknown): ChatMessage[] {
     );
   }
   return payload as ChatMessage[];
+}
+
+/**
+ * Deterministic fingerprint of generation-relevant ST settings.
+ * Must stay identical to `computeSettingsRevision` in `web-relay.js`!
+ * Deliberately excludes `active_character` / `active_group` so switching chats does not look like a settings edit.
+ */
+export function computeSettingsRevision(settingsObj: any): string {
+  const s = settingsObj && typeof settingsObj === "object" ? settingsObj : {};
+  const oai = s.oai_settings ?? {};
+  const cm = s.extension_settings?.connectionManager ?? {};
+  const regex = s.extension_settings?.regex ?? null;
+  return fnv1a32(JSON.stringify([
+    s.main_api ?? "",
+    s.username ?? "",
+    s.power_user?.persona_description ?? s.persona_description ?? "",
+    cm.selectedProfile ?? "",
+    oai.chat_completion_source ?? "",
+    oai.custom_url ?? "",
+    oai.custom_model ?? "",
+    oai.openai_model ?? "",
+    oai.claude_model ?? "",
+    oai.google_model ?? "",
+    oai.openrouter_model ?? "",
+    oai.deepseek_model ?? "",
+    oai.preset_settings_openai ?? "",
+    oai.temp_openai ?? "",
+    oai.top_p_openai ?? "",
+    oai.openai_max_tokens ?? "",
+    oai.prompts ?? null,
+    oai.prompt_order ?? null,
+    s.world_info ?? null,
+    regex,
+  ]));
+}
+
+function resolveModelFromOaiSettings(oai: any): string | null {
+  const source = typeof oai?.chat_completion_source === "string" ? oai.chat_completion_source.trim() : "";
+  const sourceKeyMap: Record<string, string> = {
+    custom: "custom_model",
+    openai: "openai_model",
+    claude: "claude_model",
+    makersuite: "google_model",
+    vertexai: "vertexai_model",
+    openrouter: "openrouter_model",
+    deepseek: "deepseek_model",
+    groq: "groq_model",
+    mistralai: "mistralai_model",
+    cohere: "cohere_model",
+    perplexity: "perplexity_model",
+    xai: "xai_model",
+  };
+  const preferredKey = sourceKeyMap[source] ?? `${source}_model`;
+  const candidates = [oai?.[preferredKey], oai?.custom_model, oai?.openai_model, oai?.claude_model, oai?.google_model];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return null;
+}
+
+export function decodeWorkspaceStatus(payload: any): StWorkspaceStatus {
+  const rawSettings = payload?.settings;
+  if (typeof rawSettings !== "string" && (!rawSettings || typeof rawSettings !== "object")) {
+    throw createStPayloadError("ST_SETTINGS_MISSING", "ST settings payload missing");
+  }
+  let settings: any;
+  try {
+    settings = typeof rawSettings === "string" ? JSON.parse(rawSettings) : rawSettings;
+  } catch {
+    throw createStPayloadError("ST_SETTINGS_INVALID", "ST settings payload is not valid JSON");
+  }
+  const oai = settings?.oai_settings ?? {};
+  const cm = settings?.extension_settings?.connectionManager ?? {};
+  const selectedId = typeof cm.selectedProfile === "string" && cm.selectedProfile.trim() ? cm.selectedProfile.trim() : null;
+  const profiles = Array.isArray(cm.profiles) ? cm.profiles : [];
+  const matchedProfile = selectedId
+    ? profiles.find((item: any) => item && typeof item === "object" && String(item.id ?? "") === selectedId)
+    : null;
+  const connectionProfile = typeof matchedProfile?.name === "string" && matchedProfile.name.trim()
+    ? matchedProfile.name.trim()
+    : null;
+  const presetName = typeof oai.preset_settings_openai === "string" && oai.preset_settings_openai.trim()
+    ? oai.preset_settings_openai.trim()
+    : null;
+  const activeCharacterAvatar = typeof settings?.active_character === "string" && settings.active_character.trim()
+    ? settings.active_character.trim()
+    : null;
+  const chatCompletionSource = typeof oai.chat_completion_source === "string" && oai.chat_completion_source.trim()
+    ? oai.chat_completion_source.trim()
+    : null;
+
+  return {
+    activeCharacterAvatar,
+    connectionProfile,
+    presetName,
+    chatCompletionSource,
+    model: resolveModelFromOaiSettings(oai),
+    settingsRev: computeSettingsRevision(settings),
+  };
 }
 
 export function decodeGenerationSettings(payload: any): StGenerationSettings {

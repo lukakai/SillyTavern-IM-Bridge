@@ -5,6 +5,7 @@ import type {
   CharacterSummary,
   ChatSearchResult,
   ModelSummary,
+  RecentSessionPreview,
   StreamEvent,
   WorldBookEntryView,
   WorldBookSummary,
@@ -95,6 +96,22 @@ interface GreetingMenuState {
 
 const greetingMenus = new Map<string, GreetingMenuState>();
 const GREETING_MENU_TTL_MS = 30 * 60 * 1000;
+
+interface RecentMenuState {
+  items: RecentSessionPreview[];
+  expiresAt: number;
+}
+
+const recentMenus = new Map<string, RecentMenuState>();
+const RECENT_MENU_TTL_MS = 30 * 60 * 1000;
+
+function getRecentMenu(key: string): RecentMenuState | undefined {
+  const now = Date.now();
+  for (const [entryKey, entry] of recentMenus) {
+    if (entry.expiresAt <= now) recentMenus.delete(entryKey);
+  }
+  return recentMenus.get(key);
+}
 
 function getGreetingMenu(key: string): GreetingMenuState | undefined {
   const now = Date.now();
@@ -436,7 +453,96 @@ async function replyCompressionProviderModels(
 }
 
 async function getGlobalSettings(accountId: string, deps: AppServices): Promise<GlobalSettingsSnapshot> {
+  const relayStatus = typeof deps.webRelayService.getStatus === "function"
+    ? deps.webRelayService.getStatus(accountId)
+    : null;
+  if (
+    relayStatus?.online
+    && relayStatus.pendingJobs === 0
+    && relayStatus.activeJobs === 0
+    && relayStatus.settingsRev
+    && typeof deps.stClient.getWorkspaceStatus === "function"
+    && typeof deps.webRelayService.refreshPage === "function"
+  ) {
+    const workspace = await deps.stClient.getWorkspaceStatus().catch(() => null);
+    if (workspace?.settingsRev && workspace.settingsRev !== relayStatus.settingsRev) {
+      await deps.webRelayService.refreshPage(accountId);
+    }
+  }
   return deps.webRelayService.executeControl({ accountId, operation: "settings_snapshot" });
+}
+
+async function buildCurrentRuntimeDisplay(accountId: string, deps: AppServices) {
+  const promptMode = (deps.accountConfigService as { getPromptMode?: (id: string) => import("../../core/models/index").PromptMode } | undefined)
+    ?.getPromptMode?.(accountId) ?? "compact";
+  let relayOnline: boolean | null = null;
+  try {
+    relayOnline = typeof deps.webRelayService?.getStatus === "function"
+      ? deps.webRelayService.getStatus(accountId).online
+      : null;
+  } catch {
+    relayOnline = null;
+  }
+  const workspace = typeof deps.stClient?.getWorkspaceStatus === "function"
+    ? await deps.stClient.getWorkspaceStatus().catch(() => null)
+    : null;
+  return {
+    promptMode,
+    relayOnline,
+    connectionProfile: workspace?.connectionProfile ?? null,
+    presetName: workspace?.presetName ?? null,
+    model: workspace?.model ?? null,
+  };
+}
+
+async function executeSyncToLatestStSession(
+  ctx: BotContext,
+  deps: AppServices,
+  botCtx: BotInstanceContext,
+  accountId: string,
+): Promise<void> {
+  const telegramChatId = ctx.chat?.id ? String(ctx.chat.id) : "";
+  if (telegramChatId && deps.generationRegistry.listForChat(accountId, telegramChatId).length > 0) {
+    await replyText(ctx, botCtx, "当前会话正在生成或排队中，请先等待完成或使用 /stop 停止后再执行 /sync。", { priority: "critical" });
+    return;
+  }
+
+  let relayRefreshed = false;
+  try {
+    const relayStatus = typeof deps.webRelayService?.getStatus === "function"
+      ? deps.webRelayService.getStatus(accountId)
+      : null;
+    if (
+      relayStatus?.online
+      && relayStatus.pendingJobs === 0
+      && relayStatus.activeJobs === 0
+      && typeof deps.webRelayService.refreshPage === "function"
+    ) {
+      await deps.webRelayService.refreshPage(accountId);
+      relayRefreshed = true;
+    }
+  } catch (error) {
+    console.warn(JSON.stringify({
+      scope: "telegram_sync",
+      event: "relay_refresh_skipped",
+      accountId,
+      message: error instanceof Error ? error.message : String(error),
+    }));
+  }
+
+  deps.sessionService.clearModelOverride(accountId);
+  const target = await deps.characterService.resolveLatestStSession();
+  deps.sessionService.setActiveSession(accountId, target.avatar, target.characterName, target.chatFile);
+
+  const [latestRecord, runtime] = await Promise.all([
+    deps.stClient.getLatestDialogueRecord(target.avatar, target.chatFile),
+    buildCurrentRuntimeDisplay(accountId, deps),
+  ]);
+  const state = deps.sessionService.getActiveSession(accountId);
+  const header = relayRefreshed
+    ? "✅ 已刷新网页中继配置，并同步到酒馆当前会话"
+    : "✅ 已同步到酒馆当前会话";
+  await replyLongText(ctx, botCtx, `${header}\n\n${renderCurrentState(state, latestRecord, runtime)}`);
 }
 
 async function replyGlobalProfiles(
@@ -1598,6 +1704,17 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
     await replyHistory(ctx, deps, getAccountId(userId, deps, botCtx), botCtx, 0);
   });
 
+  bot.command("sync", async (ctx) => {
+    const userId = await requireAuthorized(ctx, deps, botCtx);
+    if (!userId) return;
+    const accountId = getAccountId(userId, deps, botCtx);
+    try {
+      await executeSyncToLatestStSession(ctx, deps, botCtx, accountId);
+    } catch (error) {
+      await replyText(ctx, botCtx, `同步失败：${errorText(error)}`, { priority: "critical" });
+    }
+  });
+
   bot.command("recent", async (ctx) => {
     const userId = await requireAuthorized(ctx, deps, botCtx);
     if (!userId) {
@@ -1605,13 +1722,21 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
     }
 
     const accountId = getAccountId(userId, deps, botCtx);
-    const recentSessions = deps.sessionService.listRecentSessions(accountId, botCtx.config.pageSize);
-    if (recentSessions.length === 0) {
+    const tgRecent = deps.sessionService.listRecentSessions(accountId, botCtx.config.pageSize);
+    const previews = typeof deps.characterService.listGlobalRecentSessions === "function"
+      ? await deps.characterService.listGlobalRecentSessions(accountId, tgRecent, botCtx.config.pageSize)
+      : await deps.characterService.addRecentSessionPreviews(tgRecent);
+    if (previews.length === 0) {
       await replyText(ctx, botCtx, "当前还没有最近会话记录。");
       return;
     }
 
-    const previews = await deps.characterService.addRecentSessionPreviews(recentSessions);
+    if (ctx.chat?.id) {
+      recentMenus.set(`${accountId}:${ctx.chat.id}`, {
+        items: previews,
+        expiresAt: Date.now() + RECENT_MENU_TTL_MS,
+      });
+    }
     const rendered = renderRecentSessionsPage(previews);
     await replyText(ctx, botCtx, rendered.text, { reply_markup: rendered.keyboard });
   });
@@ -1957,11 +2082,14 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
 
     const accountId = getAccountId(userId, deps, botCtx);
     const state = deps.sessionService.getActiveSession(accountId);
-    const latestRecord = state?.activeCharacterAvatar && state.activeChatFile
-      ? await deps.stClient.getLatestDialogueRecord(state.activeCharacterAvatar, state.activeChatFile)
-      : null;
+    const [latestRecord, runtime] = await Promise.all([
+      state?.activeCharacterAvatar && state.activeChatFile
+        ? deps.stClient.getLatestDialogueRecord(state.activeCharacterAvatar, state.activeChatFile)
+        : Promise.resolve(null),
+      buildCurrentRuntimeDisplay(accountId, deps),
+    ]);
 
-    await replyLongText(ctx, botCtx, renderCurrentState(state, latestRecord));
+    await replyLongText(ctx, botCtx, renderCurrentState(state, latestRecord, runtime));
   });
 
   bot.command("last", async (ctx) => {
@@ -3010,16 +3138,29 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         return;
       }
 
-      deps.sessionService.setActiveSession(accountId, result.avatar, result.characterName, chat.fileId);
-      const latestRecord = await deps.stClient.getLatestDialogueRecord(result.avatar, chat.fileId);
-      await replyLongText(ctx, botCtx, renderLatestDialogue(result.characterName, chat.fileId, latestRecord));
+      const cleanChatId = chat.fileId.replace(/\.jsonl$/i, "");
+      deps.sessionService.setActiveSession(accountId, result.avatar, result.characterName, cleanChatId);
+      const latestRecord = await deps.stClient.getLatestDialogueRecord(result.avatar, cleanChatId);
+      await replyLongText(ctx, botCtx, renderLatestDialogue(result.characterName, cleanChatId, latestRecord));
+      return;
+    }
+
+    if (data === "sync:now") {
+      await ctx.answerCallbackQuery({ text: "正在同步酒馆当前会话…" });
+      try {
+        await executeSyncToLatestStSession(ctx, deps, botCtx, accountId);
+      } catch (error) {
+        await replyText(ctx, botCtx, `同步失败：${errorText(error)}`, { priority: "critical" });
+      }
       return;
     }
 
     if (data.startsWith("recent:")) {
       const index = Number(data.split(":")[1] ?? 0);
-      const recentSessions = deps.sessionService.listRecentSessions(accountId, botCtx.config.pageSize);
-      const recent = recentSessions[index];
+      const menuKey = ctx.chat?.id ? `${accountId}:${ctx.chat.id}` : "";
+      const cachedItems = menuKey ? getRecentMenu(menuKey)?.items : undefined;
+      const fallbackItems = deps.sessionService.listRecentSessions(accountId, botCtx.config.pageSize);
+      const recent = cachedItems ? cachedItems[index] : fallbackItems[index];
       await ctx.answerCallbackQuery();
 
       if (!recent) {
@@ -3027,9 +3168,10 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         return;
       }
 
-      deps.sessionService.setActiveSession(accountId, recent.characterAvatar, recent.characterName, recent.chatFile);
-      const latestRecord = await deps.stClient.getLatestDialogueRecord(recent.characterAvatar, recent.chatFile);
-      await replyLongText(ctx, botCtx, renderLatestDialogue(recent.characterName, recent.chatFile, latestRecord));
+      const cleanChatFile = recent.chatFile.replace(/\.jsonl$/i, "");
+      deps.sessionService.setActiveSession(accountId, recent.characterAvatar, recent.characterName, cleanChatFile);
+      const latestRecord = await deps.stClient.getLatestDialogueRecord(recent.characterAvatar, cleanChatFile);
+      await replyLongText(ctx, botCtx, renderLatestDialogue(recent.characterName, cleanChatFile, latestRecord));
       return;
     }
 

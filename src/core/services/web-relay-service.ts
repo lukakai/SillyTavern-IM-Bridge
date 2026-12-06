@@ -99,6 +99,8 @@ export interface WebRelayStatus {
   relayVersion: string | null;
   pageUrl: string | null;
   pageInstanceId: string | null;
+  /** Settings fingerprint loaded in the most recently seen relay page, or null if not reported. */
+  settingsRev: string | null;
   pendingJobs: number;
   activeJobs: number;
   /** At least one online page advertises the "cancel" capability (relay >= 1.4.0). */
@@ -123,6 +125,7 @@ interface RelayPresence {
   relayVersion: string | null;
   pageUrl: string | null;
   pageInstanceId: string | null;
+  settingsRev: string | null;
   capabilities: string[];
 }
 
@@ -154,6 +157,7 @@ interface RelayIdentity {
   relayVersion?: string | null;
   pageUrl?: string | null;
   pageInstanceId?: string | null;
+  settingsRev?: string | null;
   capabilities?: string[] | null;
 }
 
@@ -387,17 +391,22 @@ export class WebRelayService {
     const now = Date.now();
     this.prunePresence(accountId, now);
     const workers = this.presenceByAccount.get(accountId) ?? new Map<string, RelayPresence>();
+    const previous = workers.get(workerId);
+    const nextSettingsRev = identity.settingsRev !== undefined
+      ? optionalText(identity.settingsRev)
+      : (previous?.settingsRev ?? null);
     workers.set(workerId, {
       workerId,
       lastSeenMs: now,
       relayVersion: optionalText(identity.relayVersion),
       pageUrl: optionalText(identity.pageUrl),
       pageInstanceId: optionalText(identity.pageInstanceId),
+      settingsRev: nextSettingsRev,
       // A request that does not mention capabilities keeps what the worker advertised before; only an explicit
       // list (including an empty one) replaces it. An old relay never advertises "cancel", so it stays unsupported.
       capabilities: Array.isArray(identity.capabilities)
         ? identity.capabilities.filter((item): item is string => typeof item === "string").slice(0, 20)
-        : (workers.get(workerId)?.capabilities ?? []),
+        : (previous?.capabilities ?? []),
     });
     this.presenceByAccount.set(accountId, workers);
 
@@ -437,6 +446,7 @@ export class WebRelayService {
       relayVersion: workers[0]?.relayVersion ?? null,
       pageUrl: workers[0]?.pageUrl ?? null,
       pageInstanceId: workers[0]?.pageInstanceId ?? null,
+      settingsRev: workers[0]?.settingsRev ?? null,
       pendingJobs: accountJobs.filter((job) => job.state === "pending").length,
       activeJobs: accountJobs.filter((job) => job.state === "claimed").length,
       supportsCancel: workers.some((worker) => worker.capabilities.includes("cancel")),
@@ -635,6 +645,13 @@ export class WebRelayService {
 
     this.heartbeat(accountId, identity);
     return this.claimNext(accountId, identity.workerId);
+  }
+
+  public updateWorkerSettingsRev(accountId: string, workerId: string, settingsRev: string | null | undefined): void {
+    const rev = optionalText(settingsRev);
+    if (!rev) return;
+    const worker = this.presenceByAccount.get(accountId)?.get(workerId);
+    if (worker) worker.settingsRev = rev;
   }
 
   public complete(

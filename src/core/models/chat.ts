@@ -150,6 +150,8 @@ export interface CharacterCardDetails {
   creatorNotes?: string;
   postHistoryInstructions?: string;
   depthPrompt?: CharacterDepthPrompt | null;
+  /** Active chat file name recorded on the character card in SillyTavern. */
+  activeChat?: string | null;
   /** Standalone world book selected for this character in SillyTavern. */
   linkedWorldBook?: string | null;
   /** Informational only: the embedded lorebook remains part of the card file. */
@@ -157,4 +159,13 @@ export interface CharacterCardDetails {
   worldBookEntries?: WorldBookEntry[];
   mvu: MvuCardConfig | null;
   xuanxiang: XuanxiangCardConfig | null;
+}
+
+export interface StWorkspaceStatus {
+  activeCharacterAvatar: string | null;
+  connectionProfile: string | null;
+  presetName: string | null;
+  chatCompletionSource: string | null;
+  model: string | null;
+  settingsRev: string;
 }

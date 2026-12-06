@@ -11,9 +11,10 @@ import type {
   ModelSummary,
   MvuRangeHint,
   MvuStatusSnapshot,
+  PromptMode,
   RecentSessionPreview,
 } from "../../core/models/index";
-import { compactText, timestampToMillis } from "../../infra/st/st-chat-mapper";
+import { compactText, normalizeChatFileName, timestampToMillis } from "../../infra/st/st-chat-mapper";
 import {
   createXuanxiangState,
   extractXuanxiang,
@@ -175,7 +176,7 @@ export function renderRecentSessionsPage(recentSessions: RecentSessionPreview[])
 
   recentSessions.forEach((item, index) => {
     lines.push(`${index + 1}. ${item.characterName}`);
-    lines.push(`   ${item.chatFile}.jsonl`);
+    lines.push(`   ${normalizeChatFileName(item.chatFile)}`);
     const details = [
       item.messageCount === null ? "" : `${item.messageCount} 条消息`,
       formatDateTime(item.lastMessageAt ?? item.lastUsedAt),
@@ -194,6 +195,7 @@ export function renderRecentSessionsPage(recentSessions: RecentSessionPreview[])
       keyboard.row();
     }
   });
+  keyboard.text("🔄 同步酒馆当前会话", "sync:now");
 
   return {
     text: lines.join("\n").trim(),
@@ -202,7 +204,7 @@ export function renderRecentSessionsPage(recentSessions: RecentSessionPreview[])
 }
 
 export function renderLatestDialogue(characterName: string, chatFile: string, record: LatestDialogueRecord | null): string {
-  const lines = ["已切换到：", `${chatFile}.jsonl`, ""];
+  const lines = ["已切换到：", normalizeChatFileName(chatFile), ""];
 
   if (!record) {
     lines.push("上一条记录：");
@@ -218,13 +220,52 @@ export function renderLatestDialogue(characterName: string, chatFile: string, re
   return lines.join("\n");
 }
 
-export function renderCurrentState(state: ActiveSession | null, latestRecord: LatestDialogueRecord | null): string {
+export interface CurrentRuntimeDisplayInfo {
+  promptMode?: PromptMode | null;
+  relayOnline?: boolean | null;
+  connectionProfile?: string | null;
+  presetName?: string | null;
+  model?: string | null;
+}
+
+function formatPromptModeLabel(mode: PromptMode, relayOnline?: boolean | null): string {
+  if (mode === "web") {
+    const relayTag = relayOnline === true ? " · 🟢 中继在线" : relayOnline === false ? " · ⚪ 中继离线" : "";
+    return `网页完整模式 (web)${relayTag}`;
+  }
+  if (mode === "enhanced") return "安全增强模式 (enhanced)";
+  return "简化提示词模式 (compact)";
+}
+
+export function renderCurrentState(
+  state: ActiveSession | null,
+  latestRecord: LatestDialogueRecord | null,
+  runtime?: CurrentRuntimeDisplayInfo,
+): string {
   if (!state || !state.activeCharacterAvatar || !state.activeCharacterName || !state.activeChatFile) {
-    return "当前还没有绑定角色和会话。请先使用 /characters 或 /history。";
+    return "当前还没有绑定角色和会话。请使用 /sync 一键同步酒馆当前对话，或使用 /chars 选择角色。";
   }
 
   const base = renderLatestDialogue(state.activeCharacterName, state.activeChatFile, latestRecord);
-  return `${base}\n当前模型：${state.activeModelOverride ?? "ST 默认"}`;
+  if (!runtime) {
+    return `${base}\n当前模型：${state.activeModelOverride ?? "ST 默认"}`;
+  }
+
+  const extraLines: string[] = [];
+  if (runtime.promptMode) {
+    extraLines.push(`提示词模式：${formatPromptModeLabel(runtime.promptMode, runtime.relayOnline)}`);
+  }
+  if (runtime.connectionProfile) {
+    extraLines.push(`连接配置：${runtime.connectionProfile}`);
+  }
+  if (runtime.presetName) {
+    extraLines.push(`当前预设：${runtime.presetName}`);
+  }
+  const effectiveModel = state.activeModelOverride
+    ? `${state.activeModelOverride}（会话覆盖）`
+    : (runtime.model ?? "ST 默认");
+  extraLines.push(`当前模型：${effectiveModel}`);
+  return `${base}\n${extraLines.join("\n")}`;
 }
 
 export function splitTelegramText(text: string, maxLength = 3500): string[] {
@@ -581,16 +622,17 @@ export function renderHelp(): string {
   return [
     "可用命令：",
     "/start - 开始使用",
+    "/sync - 一键同步酒馆最新 API/预设配置与当前对话",
     "/chars - 选择角色",
     "/hist - 查看历史会话",
     "/new - 基于当前角色新建会话",
-    "/now - 查看当前会话",
+    "/now - 查看当前会话与真实运行配置",
     "/last - 查看最后一轮",
     "/stop - 停止正在生成的回复（也可点进度消息上的“停止生成”）",
     "/redo - 重新生成当前回复",
     "/undo [数量] - 删除最近一轮或多轮（最多 10 轮）",
     "/revoke - 撤回上一轮（TG + ST）",
-    "/recent - 查看最近使用的会话",
+    "/recent - 查看酒馆与 TG 最近会话",
     "/health - 查看数据库、Bot 与网页中继状态",
     "/relay [status|refresh|start|stop|restart] - 查看或控制 Mac mini 无头中继",
     "/api - 查看并切换酒馆全局 Connection Manager 配置",

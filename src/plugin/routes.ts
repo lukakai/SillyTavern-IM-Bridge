@@ -176,12 +176,13 @@ export function registerRoutes(router: Router, services: AppServices): void {
     const relayVersion = typeof req.body?.relayVersion === "string" ? req.body.relayVersion.slice(0, 100) : null;
     const pageUrl = typeof req.body?.pageUrl === "string" ? req.body.pageUrl.slice(0, 500) : null;
     const pageInstanceId = typeof req.body?.pageInstanceId === "string" ? req.body.pageInstanceId.slice(0, 200) : null;
+    const settingsRev = typeof req.body?.settingsRev === "string" ? req.body.settingsRev.slice(0, 64) : undefined;
     const activeJobId = typeof req.body?.activeJobId === "string" ? req.body.activeJobId.slice(0, 200) : null;
     const streamText = typeof req.body?.streamText === "string" ? req.body.streamText.slice(0, 100_000) : null;
     const capabilities = readCapabilities(req.body?.capabilities);
     res.json(services.webRelayService.heartbeat(
       accountId,
-      { workerId, relayVersion, pageUrl, pageInstanceId, capabilities },
+      { workerId, relayVersion, pageUrl, pageInstanceId, settingsRev, capabilities },
       activeJobId,
       streamText,
     ));
@@ -193,11 +194,12 @@ export function registerRoutes(router: Router, services: AppServices): void {
     const relayVersion = typeof req.body?.relayVersion === "string" ? req.body.relayVersion.slice(0, 100) : null;
     const pageUrl = typeof req.body?.pageUrl === "string" ? req.body.pageUrl.slice(0, 500) : null;
     const pageInstanceId = typeof req.body?.pageInstanceId === "string" ? req.body.pageInstanceId.slice(0, 200) : null;
+    const settingsRev = typeof req.body?.settingsRev === "string" ? req.body.settingsRev.slice(0, 64) : undefined;
     const waitMs = Number(req.body?.waitMs);
     const capabilities = readCapabilities(req.body?.capabilities);
     const job = await services.webRelayService.poll(
       accountId,
-      { workerId, relayVersion, pageUrl, pageInstanceId, capabilities },
+      { workerId, relayVersion, pageUrl, pageInstanceId, settingsRev, capabilities },
       Number.isFinite(waitMs) ? waitMs : undefined,
     );
     if (!job) {
@@ -210,6 +212,8 @@ export function registerRoutes(router: Router, services: AppServices): void {
   router.post("/web-relay/jobs/:jobId/complete", asyncHandler(async (req, res) => {
     const accountId = accountIdFromCtx(req);
     const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.slice(0, 200) : "";
+    const settingsRev = typeof req.body?.settingsRev === "string" ? req.body.settingsRev.slice(0, 64) : null;
+    services.webRelayService.updateWorkerSettingsRev(accountId, workerId, settingsRev);
     const outcome = services.webRelayService.complete(accountId, workerId, req.params.jobId, readCompletion(req.body));
     if (outcome === "late") {
       res.json({ late: true });

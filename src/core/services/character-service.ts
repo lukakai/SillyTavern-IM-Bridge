@@ -6,6 +6,7 @@ import type {
   ChatSearchResult,
   RecentSession,
   RecentSessionPreview,
+  StWorkspaceStatus,
   StoredChatSession,
 } from "../models/index";
 import { StClient } from "../../infra/st/st-client";
@@ -214,6 +215,134 @@ export class CharacterService {
     return results
       .flatMap((result) => result.status === "fulfilled" ? result.value : [])
       .sort((left, right) => timestampToMillis(right.lastMessageAt) - timestampToMillis(left.lastMessageAt));
+  }
+
+  public async listGlobalRecentSessions(
+    accountId: string,
+    tgRecent: RecentSession[],
+    limit = 8,
+  ): Promise<RecentSessionPreview[]> {
+    const safeLimit = Math.max(1, Math.floor(limit));
+    let allChats: StoredChatSession[];
+    try {
+      if (typeof this.stClient.listCharacters !== "function") {
+        return (await this.addRecentSessionPreviews(tgRecent)).slice(0, safeLimit);
+      }
+      allChats = await this.listAllChats();
+    } catch {
+      return (await this.addRecentSessionPreviews(tgRecent)).slice(0, safeLimit);
+    }
+
+    const stripExt = (value: string): string => value.replace(/\.jsonl$/i, "");
+    const merged = new Map<string, RecentSessionPreview & { sortTimeMs: number }>();
+
+    for (const chat of allChats) {
+      const normalized = normalizeChatFileName(chat.fileId);
+      const key = `${chat.avatar}::${normalized}`;
+      const timeMs = timestampToMillis(chat.lastMessageAt);
+      merged.set(key, {
+        accountId,
+        characterAvatar: chat.avatar,
+        characterName: chat.characterName,
+        chatFile: stripExt(chat.fileId),
+        activeModelOverride: null,
+        lastUsedAt: typeof chat.lastMessageAt === "string" && chat.lastMessageAt
+          ? chat.lastMessageAt
+          : new Date(timeMs || 0).toISOString(),
+        messageCount: chat.messageCount ?? null,
+        lastMessageAt: chat.lastMessageAt ?? null,
+        previewMessage: chat.previewMessage?.trim() || null,
+        sortTimeMs: timeMs,
+      });
+    }
+
+    for (const item of tgRecent) {
+      const normalized = normalizeChatFileName(item.chatFile);
+      const key = `${item.characterAvatar}::${normalized}`;
+      const usedMs = timestampToMillis(item.lastUsedAt);
+      const existing = merged.get(key);
+      if (existing) {
+        existing.activeModelOverride = item.activeModelOverride ?? existing.activeModelOverride;
+        existing.lastUsedAt = item.lastUsedAt;
+        existing.sortTimeMs = Math.max(existing.sortTimeMs, usedMs);
+      } else {
+        merged.set(key, {
+          ...item,
+          chatFile: stripExt(item.chatFile),
+          messageCount: null,
+          lastMessageAt: item.lastUsedAt,
+          previewMessage: null,
+          sortTimeMs: usedMs,
+        });
+      }
+    }
+
+    return [...merged.values()]
+      .sort((left, right) => right.sortTimeMs - left.sortTimeMs)
+      .slice(0, safeLimit)
+      .map(({ sortTimeMs: _unused, ...preview }) => preview);
+  }
+
+  public async resolveLatestStSession(): Promise<{
+    avatar: string;
+    characterName: string;
+    chatFile: string;
+    workspace: StWorkspaceStatus;
+  }> {
+    const stripExt = (value: string): string => value.replace(/\.jsonl$/i, "");
+    const workspace = await this.stClient.getWorkspaceStatus();
+
+    if (workspace.activeCharacterAvatar) {
+      try {
+        const [card, chats] = await Promise.all([
+          this.getCharacterCard(workspace.activeCharacterAvatar),
+          this.listCharacterChats(workspace.activeCharacterAvatar),
+        ]);
+        if (card.activeChat) {
+          const matched = chats.find(
+            (chat) => normalizeChatFileName(chat.fileId) === normalizeChatFileName(card.activeChat!),
+          );
+          if (matched) {
+            return {
+              avatar: card.avatar,
+              characterName: card.name,
+              chatFile: stripExt(matched.fileId),
+              workspace,
+            };
+          }
+          if (chats.length === 0) {
+            return {
+              avatar: card.avatar,
+              characterName: card.name,
+              chatFile: stripExt(card.activeChat),
+              workspace,
+            };
+          }
+        }
+        if (chats[0]) {
+          return {
+            avatar: card.avatar,
+            characterName: card.name,
+            chatFile: stripExt(chats[0].fileId),
+            workspace,
+          };
+        }
+      } catch {
+        // Fall through to scanning global recent chats if active_character is stale.
+      }
+    }
+
+    const allChats = await this.listAllChats();
+    if (allChats[0]) {
+      return {
+        avatar: allChats[0].avatar,
+        characterName: allChats[0].characterName,
+        chatFile: stripExt(allChats[0].fileId),
+        workspace,
+      };
+    }
+
+    throw new AppError("NO_ST_SESSION_FOUND", "酒馆中尚未找到可同步的历史会话，请先使用 /chars 新建会话。", 404);
   }
 
   public async createChatFromCharacter(avatar: string, openingIndex = 0): Promise<StoredChatSession> {

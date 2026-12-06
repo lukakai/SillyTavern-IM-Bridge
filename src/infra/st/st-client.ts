@@ -6,6 +6,7 @@
   LatestDialogueRecord,
   ModelSummary,
   StGenerationSettings,
+  StWorkspaceStatus,
   WorldBookDocument,
   WorldBookSummary,
 } from "../../core/models/index";
@@ -17,6 +18,7 @@ import {
   decodeChatSearchResults,
   decodeGenerationSettings,
   decodeModelSummaries,
+  decodeWorkspaceStatus,
 } from "./st-decoders";
 import { createStGenerateError, createStRequestError } from "./st-errors";
 import { pickLatestDialogueRecord } from "./st-chat-mapper";
@@ -128,7 +130,7 @@ export class StClient {
   public async getChatMessages(avatar: string, fileId: string): Promise<ChatMessage[]> {
     const payload = await this.postJson("/api/chats/get", {
       avatar_url: avatar,
-      file_name: fileId,
+      file_name: fileId.replace(/\.jsonl$/i, ""),
     });
 
     return decodeChatMessages(payload);
@@ -154,6 +156,11 @@ export class StClient {
   public async getGenerationSettings(): Promise<StGenerationSettings> {
     const payload = await this.postJson("/api/settings/get", {});
     return decodeGenerationSettings(payload);
+  }
+
+  public async getWorkspaceStatus(): Promise<StWorkspaceStatus> {
+    const payload = await this.postJson("/api/settings/get", {});
+    return decodeWorkspaceStatus(payload);
   }
 
   public async listWorldBooks(): Promise<WorldBookSummary[]> {
@@ -357,7 +364,7 @@ export class StClient {
     await this.postJson("/api/chats/save", {
       avatar_url: params.avatar,
       ch_name: params.characterName,
-      file_name: params.chatFile,
+      file_name: params.chatFile.replace(/\.jsonl$/i, ""),
       chat: params.chat,
       force: false,
     });
