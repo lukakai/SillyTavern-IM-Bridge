@@ -143,6 +143,8 @@ interface InternalJob {
   timer: ReturnType<typeof setTimeout>;
   cancel: JobCancelState | null;
   abortCleanup: (() => void) | null;
+  onStreamText: ((text: string) => void) | null;
+  lastStreamText: string;
   resolve: (completion: WebRelayCompletion) => void;
   reject: (error: Error) => void;
 }
@@ -374,7 +376,12 @@ export class WebRelayService {
     for (const accountId of [...this.jobOrderByAccount.keys()]) this.expireStaleClaims(accountId, now);
   }
 
-  public heartbeat(accountId: string, identity: RelayIdentity, activeJobId?: string | null): WebRelayHeartbeatResult {
+  public heartbeat(
+    accountId: string,
+    identity: RelayIdentity,
+    activeJobId?: string | null,
+    streamText?: string | null,
+  ): WebRelayHeartbeatResult {
     if (this.closed) throw new AppError("WEB_RELAY_CLOSED", "网页中继服务正在关闭", 503);
     const workerId = requiredText(identity.workerId, "workerId");
     const now = Date.now();
@@ -398,6 +405,14 @@ export class WebRelayService {
       const job = this.jobs.get(activeJobId);
       if (job?.accountId === accountId && job.claimedBy === workerId && job.state === "claimed") {
         job.leaseUntilMs = now + this.options.leaseTimeoutMs;
+        if (!job.cancel && typeof streamText === "string" && streamText && streamText !== job.lastStreamText) {
+          job.lastStreamText = streamText;
+          try {
+            job.onStreamText?.(streamText);
+          } catch {
+            // Best-effort streaming preview must never break heartbeat lease renewal.
+          }
+        }
       }
     }
 
@@ -440,6 +455,8 @@ export class WebRelayService {
     modelOverride?: string | null;
     /** Aborting cancels the job: pending jobs are dropped, claimed jobs are stopped in the browser. */
     signal?: AbortSignal;
+    /** Optional live streaming preview pushed by the browser via active heartbeats. */
+    onStreamText?: (text: string) => void;
   }): Promise<WebRelayCompletion> {
     const accountId = requiredText(params.accountId, "accountId");
     const publicJob: WebRelayJob = {
@@ -456,7 +473,7 @@ export class WebRelayService {
     if (params.signal?.aborted) {
       return emptyCancelledCompletion("user");
     }
-    const promise = this.enqueue(accountId, publicJob, this.options.jobTimeoutMs, true);
+    const promise = this.enqueue(accountId, publicJob, this.options.jobTimeoutMs, true, params.onStreamText ?? null);
     const signal = params.signal;
     if (signal) {
       const onAbort = (): void => { this.requestCancel(accountId, publicJob.id, "user"); };
@@ -556,6 +573,7 @@ export class WebRelayService {
     publicJob: WebRelayJob,
     timeoutMs: number,
     isGeneration: boolean,
+    onStreamText: ((text: string) => void) | null = null,
   ): Promise<WebRelayCompletion> {
     this.requireOnline(accountId);
     const now = Date.now();
@@ -579,6 +597,8 @@ export class WebRelayService {
         timer,
         cancel: null,
         abortCleanup: null,
+        onStreamText,
+        lastStreamText: "",
         resolve,
         reject,
       });
@@ -887,6 +907,7 @@ export class WebRelayService {
     if (job.cancel) clearTimeout(job.cancel.graceTimer);
     job.abortCleanup?.();
     job.abortCleanup = null;
+    job.onStreamText = null;
     this.jobs.delete(jobId);
     this.recordTombstone(jobId, job.accountId, outcome);
     const order = this.jobOrderByAccount.get(job.accountId)?.filter((id) => id !== jobId) ?? [];

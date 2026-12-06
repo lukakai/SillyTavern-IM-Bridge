@@ -90,9 +90,19 @@ interface GreetingMenuState {
   greetings: string[];
   index: number;
   messageIds: number[];
+  expiresAt: number;
 }
 
 const greetingMenus = new Map<string, GreetingMenuState>();
+const GREETING_MENU_TTL_MS = 30 * 60 * 1000;
+
+function getGreetingMenu(key: string): GreetingMenuState | undefined {
+  const now = Date.now();
+  for (const [entryKey, entry] of greetingMenus) {
+    if (entry.expiresAt <= now) greetingMenus.delete(entryKey);
+  }
+  return greetingMenus.get(key);
+}
 
 interface WorldBookPendingChange {
   entryRef: string;
@@ -303,7 +313,7 @@ async function replyGreetingSelection(
     return;
   }
   const key = `${accountId}:${chatId}`;
-  const previous = greetingMenus.get(key);
+  const previous = getGreetingMenu(key);
   const messageIds = await renderGreetingMenu(ctx, botCtx, chatId, rendered.text, rendered.keyboard, previous?.messageIds ?? []);
   greetingMenus.set(key, {
     accountId,
@@ -313,6 +323,7 @@ async function replyGreetingSelection(
     greetings,
     index: Math.min(Math.max(Math.floor(index), 0), greetings.length - 1),
     messageIds,
+    expiresAt: Date.now() + GREETING_MENU_TTL_MS,
   });
 }
 
@@ -2936,7 +2947,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         return;
       }
       const greetingChatId = ctx.chat?.id;
-      const greetingMenu = greetingChatId ? greetingMenus.get(`${accountId}:${greetingChatId}`) : undefined;
+      const greetingMenu = greetingChatId ? getGreetingMenu(`${accountId}:${greetingChatId}`) : undefined;
       const activeGreetingState = deps.sessionService.getActiveSession(accountId);
       if (!greetingChatId) {
         await ctx.answerCallbackQuery({ text: "开场白选择已失效" });

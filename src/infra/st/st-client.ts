@@ -140,8 +140,15 @@ export class StClient {
   }
 
   public async getCharacterCard(avatar: string): Promise<CharacterCardDetails> {
-    const payload = await this.postJson("/api/characters/all", {});
-    return decodeCharacterCard(payload, avatar);
+    try {
+      const payload = await this.postJson("/api/characters/get", { avatar_url: avatar });
+      return decodeCharacterCard(payload, avatar);
+    } catch (error) {
+      if (error instanceof AppError && error.code === "ST_REQUEST_FAILED" && error.message.endsWith("-> 404")) {
+        throw new AppError("CHARACTER_NOT_FOUND", `Character not found: ${avatar}`, 502);
+      }
+      throw error;
+    }
   }
 
   public async getGenerationSettings(): Promise<StGenerationSettings> {
@@ -265,7 +272,17 @@ export class StClient {
               continue;
             }
 
-            const parsed = JSON.parse(jsonText);
+            let parsed: any;
+            try {
+              parsed = JSON.parse(jsonText);
+            } catch {
+              console.warn(JSON.stringify({
+                scope: "st_client",
+                event: "malformed_sse_frame",
+                preview: jsonText.slice(0, 160),
+              }));
+              continue;
+            }
             if (typeof parsed?.error?.message === "string" && parsed.error.message.trim()) {
               errorMessage = parsed.error.message.trim();
             }
@@ -283,13 +300,6 @@ export class StClient {
 
       if (errorMessage) {
         throw createStGenerateError(errorMessage);
-      }
-
-      if (!content.trim()) {
-        return this.generateChatReply({
-          settings: params.settings,
-          messages: params.messages,
-        });
       }
 
       return {

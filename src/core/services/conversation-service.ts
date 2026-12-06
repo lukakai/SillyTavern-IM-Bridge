@@ -413,16 +413,32 @@ export class ConversationService {
       await params.onProgress?.({ type: "started", sessionKey });
 
       if (this.resolvePromptMode(params.accountId) === "web") {
-        const result = await this.executeWebRelayGuarded({
-          accountId: params.accountId,
-          avatar: params.avatar,
-          characterName: params.characterName,
-          chatFile: params.chatFile,
-          text: params.text,
-          modelOverride: params.modelOverride,
-          operation: params.includeUserMessage ? "send" : "regenerate",
-          signal: params.signal,
-        }, params.persistChat !== false);
+        let streamChain = Promise.resolve();
+        let result: GeneratedReplyCandidate;
+        try {
+          result = await this.executeWebRelayGuarded({
+            accountId: params.accountId,
+            avatar: params.avatar,
+            characterName: params.characterName,
+            chatFile: params.chatFile,
+            text: params.text,
+            modelOverride: params.modelOverride,
+            operation: params.includeUserMessage ? "send" : "regenerate",
+            signal: params.signal,
+            onStreamText: params.onProgress
+              ? (fullText) => {
+                if (!fullText || fullText === previousText) return;
+                const delta = fullText.startsWith(previousText) ? fullText.slice(previousText.length) : fullText;
+                previousText = fullText;
+                streamChain = streamChain
+                  .then(async () => { await params.onProgress?.({ type: "delta", text: delta, fullText }); })
+                  .catch(() => { /* progress rendering is best-effort */ });
+              }
+              : undefined,
+          }, params.persistChat !== false);
+        } finally {
+          await streamChain;
+        }
 
         await params.onProgress?.({
           type: "done",
@@ -564,6 +580,7 @@ export class ConversationService {
       modelOverride?: string | null;
       operation: WebRelayGenerationOperation;
       signal?: AbortSignal;
+      onStreamText?: (text: string) => void;
     },
     persist: boolean,
   ): Promise<GeneratedReplyCandidate> {
@@ -599,6 +616,7 @@ export class ConversationService {
         text: params.text,
         modelOverride: params.modelOverride,
         signal: params.signal,
+        onStreamText: params.onStreamText,
       });
     } catch (error) {
       if (!(error instanceof WebRelayOutcomeError)) throw error;

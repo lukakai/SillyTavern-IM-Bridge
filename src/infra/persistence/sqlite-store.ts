@@ -1,4 +1,5 @@
-﻿import fs from "node:fs";
+﻿import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
@@ -31,6 +32,136 @@ import type {
 import { safeJsonParse, safeJsonStringify } from "../../shared/utils/safe-json";
 import { buildSessionKey, buildTelegramAccountId } from "../../shared/utils/ids";
 import { nowIso } from "../../shared/utils/time";
+
+const statementCaches = new WeakMap<DatabaseSync, Map<string, ReturnType<DatabaseSync["prepare"]>>>();
+
+function prepareStmt(db: DatabaseSync, sql: string): ReturnType<DatabaseSync["prepare"]> {
+  let cache = statementCaches.get(db);
+  if (!cache) {
+    cache = new Map();
+    statementCaches.set(db, cache);
+  }
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    cache.set(sql, stmt);
+  }
+  return stmt;
+}
+
+const TOKEN_CIPHER_PREFIX = "enc:v1:";
+const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const TURN_RETENTION_DAYS = 30;
+const TURN_MIN_KEEP_PER_ACCOUNT = 500;
+const HISTORY_SYNC_MAX_SESSIONS = 100;
+
+function deriveTokenSecretKey(secret?: string | null): Buffer | null {
+  const raw = (secret ?? process.env.IM_BRIDGE_TOKEN_SECRET ?? "").trim();
+  if (!raw) return null;
+  return crypto.createHash("sha256").update(raw, "utf8").digest();
+}
+
+export function encryptBotToken(token: string | null, secret?: string | null): string | null {
+  if (!token) return null;
+  if (token.startsWith(TOKEN_CIPHER_PREFIX)) return token;
+  const key = deriveTokenSecretKey(secret);
+  if (!key) return token;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${TOKEN_CIPHER_PREFIX}${iv.toString("base64url")}:${tag.toString("base64url")}:${encrypted.toString("base64url")}`;
+}
+
+export function decryptBotToken(stored: string | null, secret?: string | null): string | null {
+  if (!stored) return null;
+  if (!stored.startsWith(TOKEN_CIPHER_PREFIX)) return stored;
+  const key = deriveTokenSecretKey(secret);
+  if (!key) {
+    console.error(JSON.stringify({ scope: "sqlite_store", event: "token_decrypt_missing_secret" }));
+    return null;
+  }
+  const parts = stored.slice(TOKEN_CIPHER_PREFIX.length).split(":");
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0]!, "base64url");
+    const tag = Buffer.from(parts[1]!, "base64url");
+    const data = Buffer.from(parts[2]!, "base64url");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+  } catch {
+    console.error(JSON.stringify({ scope: "sqlite_store", event: "token_decrypt_failed" }));
+    return null;
+  }
+}
+
+export function runDatabaseMaintenance(
+  db: DatabaseSync,
+  options: {
+    now?: Date;
+    turnRetentionDays?: number;
+    turnMinKeepPerAccount?: number;
+    historySyncMaxSessions?: number;
+  } = {},
+): { expiredCodes: number; prunedTurns: number; prunedSnapshots: number } {
+  const now = options.now ?? new Date();
+  const nowStr = now.toISOString();
+  const retentionDays = Math.max(1, options.turnRetentionDays ?? TURN_RETENTION_DAYS);
+  const minKeep = Math.max(1, options.turnMinKeepPerAccount ?? TURN_MIN_KEEP_PER_ACCOUNT);
+  const maxSessions = Math.max(1, options.historySyncMaxSessions ?? HISTORY_SYNC_MAX_SESSIONS);
+  const cutoffIso = new Date(now.getTime() - retentionDays * 86_400_000).toISOString();
+
+  const expiredRes = prepareStmt(db, `DELETE FROM bind_codes WHERE expires_at <= ?`).run(nowStr) as { changes?: number | bigint };
+  const turnsRes = prepareStmt(db, `
+    DELETE FROM turn_records
+    WHERE status != 'started'
+      AND created_at < ?
+      AND id NOT IN (
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY id DESC) AS rn
+          FROM turn_records
+        )
+        WHERE rn <= ?
+      )
+  `).run(cutoffIso, minKeep) as { changes?: number | bigint };
+
+  const snapRes = prepareStmt(db, `
+    DELETE FROM history_sync_snapshots
+    WHERE session_key NOT IN (
+      SELECT session_key FROM history_sync_snapshots
+      ORDER BY updated_at DESC
+      LIMIT ?
+    )
+  `).run(maxSessions) as { changes?: number | bigint };
+
+  prepareStmt(db, `
+    DELETE FROM history_sync_messages
+    WHERE session_key NOT IN (SELECT session_key FROM history_sync_snapshots)
+  `).run();
+
+  return {
+    expiredCodes: Number(expiredRes.changes ?? 0),
+    prunedTurns: Number(turnsRes.changes ?? 0),
+    prunedSnapshots: Number(snapRes.changes ?? 0),
+  };
+}
+
+function upgradePlaintextTokensIfConfigured(db: DatabaseSync): void {
+  if (!deriveTokenSecretKey()) return;
+  const rows = prepareStmt(db, `
+    SELECT account_id, telegram_bot_token
+    FROM account_configs
+    WHERE telegram_bot_token IS NOT NULL AND telegram_bot_token != ''
+  `).all() as Array<Record<string, unknown>>;
+  for (const row of rows) {
+    const raw = String(row.telegram_bot_token ?? "");
+    if (raw && !raw.startsWith(TOKEN_CIPHER_PREFIX)) {
+      prepareStmt(db, `UPDATE account_configs SET telegram_bot_token = ? WHERE account_id = ?`)
+        .run(encryptBotToken(raw), String(row.account_id));
+    }
+  }
+}
 
 function parseTurnRecord(row: Record<string, unknown>): TurnRecord {
   return {
@@ -71,7 +202,7 @@ export class SqliteAccountRepository implements AccountRepository {
   }
 
   public getAccount(accountId: string): Account | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT account_id, display_name, created_at
       FROM accounts
       WHERE account_id = ?
@@ -89,7 +220,7 @@ export class SqliteAccountRepository implements AccountRepository {
   }
 
   public listAccounts(): Account[] {
-    const rows = this.db.prepare(`
+    const rows = prepareStmt(this.db, `
       SELECT account_id, display_name, created_at
       FROM accounts
       ORDER BY created_at ASC
@@ -103,7 +234,7 @@ export class SqliteAccountRepository implements AccountRepository {
   }
 
   public getIdentity(channel: IdentityChannel, externalUserId: string): ExternalIdentity | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT account_id, channel, external_user_id, created_at
       FROM external_identities
       WHERE channel = ? AND external_user_id = ?
@@ -132,7 +263,7 @@ export class SqliteAccountRepository implements AccountRepository {
 
   public ensureAccount(accountId: string, displayName: string | null = null): Account {
     const now = nowIso();
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO accounts (account_id, display_name, created_at)
       VALUES (?, ?, ?)
       ON CONFLICT(account_id) DO UPDATE SET
@@ -155,7 +286,7 @@ export class SqliteAccountRepository implements AccountRepository {
 
     const accountId = params.preferredAccountId?.trim() || `${params.channel}:${params.externalUserId}`;
     const account = this.ensureAccount(accountId, params.displayName ?? null);
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT OR IGNORE INTO external_identities (account_id, channel, external_user_id, created_at)
       VALUES (?, ?, ?, ?)
     `).run(account.accountId, params.channel, params.externalUserId, nowIso());
@@ -164,7 +295,7 @@ export class SqliteAccountRepository implements AccountRepository {
   }
 
   public linkExternalIdentity(accountId: string, channel: IdentityChannel, externalUserId: string): void {
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT OR IGNORE INTO external_identities (account_id, channel, external_user_id, created_at)
       VALUES (?, ?, ?, ?)
     `).run(accountId, channel, externalUserId, nowIso());
@@ -181,7 +312,7 @@ export class SqliteAccountRepository implements AccountRepository {
     }
     const accountId = `handle:${handle}`;
     const now = nowIso();
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO accounts (account_id, display_name, created_at, st_user_handle, role)
       VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(account_id) DO UPDATE SET
@@ -193,7 +324,7 @@ export class SqliteAccountRepository implements AccountRepository {
   }
 
   public getSTUserAccount(accountId: string): STUserAccount | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT account_id, display_name, created_at, st_user_handle, role
       FROM accounts
       WHERE account_id = ?
@@ -211,7 +342,7 @@ export class SqliteAccountRepository implements AccountRepository {
   }
 
   public listSTUserAccounts(): STUserAccount[] {
-    const rows = this.db.prepare(`
+    const rows = prepareStmt(this.db, `
       SELECT account_id, display_name, created_at, st_user_handle, role
       FROM accounts
       WHERE st_user_handle IS NOT NULL
@@ -235,7 +366,7 @@ export class SqliteSessionRepository implements SessionRepository {
   }
 
   public getActiveSession(accountId: string): ActiveSession | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT account_id, active_character_avatar, active_character_name, active_chat_file, active_model_override, current_model, compression_model_override, updated_at
       FROM active_sessions
       WHERE account_id = ?
@@ -259,7 +390,7 @@ export class SqliteSessionRepository implements SessionRepository {
 
   public setActiveCharacter(accountId: string, avatar: string, name: string): void {
     const now = nowIso();
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO active_sessions (account_id, active_character_avatar, active_character_name, active_chat_file, active_model_override, current_model, compression_model_override, updated_at)
       VALUES (?, ?, ?, NULL, COALESCE((SELECT active_model_override FROM active_sessions WHERE account_id = ?), NULL), COALESCE((SELECT current_model FROM active_sessions WHERE account_id = ?), NULL), COALESCE((SELECT compression_model_override FROM active_sessions WHERE account_id = ?), NULL), ?)
       ON CONFLICT(account_id) DO UPDATE SET
@@ -272,7 +403,7 @@ export class SqliteSessionRepository implements SessionRepository {
 
   public setActiveSession(accountId: string, avatar: string, characterName: string, chatFile: string): void {
     const now = nowIso();
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO active_sessions (account_id, active_character_avatar, active_character_name, active_chat_file, active_model_override, current_model, compression_model_override, updated_at)
       VALUES (?, ?, ?, ?, COALESCE((SELECT active_model_override FROM active_sessions WHERE account_id = ?), NULL), COALESCE((SELECT current_model FROM active_sessions WHERE account_id = ?), NULL), COALESCE((SELECT compression_model_override FROM active_sessions WHERE account_id = ?), NULL), ?)
       ON CONFLICT(account_id) DO UPDATE SET
@@ -282,7 +413,7 @@ export class SqliteSessionRepository implements SessionRepository {
         updated_at = excluded.updated_at
     `).run(accountId, avatar, characterName, chatFile, accountId, accountId, accountId, now);
 
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO recent_sessions (account_id, character_avatar, character_name, chat_file, active_model_override, last_used_at)
       VALUES (?, ?, ?, ?, COALESCE((SELECT active_model_override FROM active_sessions WHERE account_id = ?), NULL), ?)
       ON CONFLICT(account_id, character_avatar, chat_file) DO UPDATE SET
@@ -294,7 +425,7 @@ export class SqliteSessionRepository implements SessionRepository {
 
   public setActiveModelOverride(accountId: string, modelId: string): void {
     const now = nowIso();
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO active_sessions (account_id, active_character_avatar, active_character_name, active_chat_file, active_model_override, current_model, compression_model_override, updated_at)
       VALUES (?, NULL, NULL, NULL, ?, COALESCE((SELECT current_model FROM active_sessions WHERE account_id = ?), NULL), COALESCE((SELECT compression_model_override FROM active_sessions WHERE account_id = ?), NULL), ?)
       ON CONFLICT(account_id) DO UPDATE SET
@@ -302,7 +433,7 @@ export class SqliteSessionRepository implements SessionRepository {
         updated_at = excluded.updated_at
     `).run(accountId, modelId, accountId, accountId, now);
 
-    this.db.prepare(`
+    prepareStmt(this.db, `
       UPDATE recent_sessions
       SET active_model_override = ?,
           last_used_at = ?
@@ -313,14 +444,14 @@ export class SqliteSessionRepository implements SessionRepository {
   }
 
   public clearActiveModelOverride(accountId: string): void {
-    this.db.prepare(`
+    prepareStmt(this.db, `
       UPDATE active_sessions
       SET active_model_override = NULL,
           updated_at = ?
       WHERE account_id = ?
     `).run(nowIso(), accountId);
 
-    this.db.prepare(`
+    prepareStmt(this.db, `
       UPDATE recent_sessions
       SET active_model_override = NULL,
           last_used_at = ?
@@ -332,7 +463,7 @@ export class SqliteSessionRepository implements SessionRepository {
 
   public setCompressionModelOverride(accountId: string, modelId: string): void {
     const now = nowIso();
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO active_sessions (account_id, active_character_avatar, active_character_name, active_chat_file, active_model_override, current_model, compression_model_override, updated_at)
       VALUES (?, NULL, NULL, NULL, COALESCE((SELECT active_model_override FROM active_sessions WHERE account_id = ?), NULL), COALESCE((SELECT current_model FROM active_sessions WHERE account_id = ?), NULL), ?, ?)
       ON CONFLICT(account_id) DO UPDATE SET
@@ -342,7 +473,7 @@ export class SqliteSessionRepository implements SessionRepository {
   }
 
   public clearCompressionModelOverride(accountId: string): void {
-    this.db.prepare(`
+    prepareStmt(this.db, `
       UPDATE active_sessions
       SET compression_model_override = NULL,
           updated_at = ?
@@ -351,7 +482,7 @@ export class SqliteSessionRepository implements SessionRepository {
   }
 
   public setCurrentModel(accountId: string, modelId: string | null): void {
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO active_sessions (account_id, active_character_avatar, active_character_name, active_chat_file, active_model_override, current_model, compression_model_override, updated_at)
       VALUES (?, NULL, NULL, NULL, COALESCE((SELECT active_model_override FROM active_sessions WHERE account_id = ?), NULL), ?, COALESCE((SELECT compression_model_override FROM active_sessions WHERE account_id = ?), NULL), ?)
       ON CONFLICT(account_id) DO UPDATE SET
@@ -361,7 +492,7 @@ export class SqliteSessionRepository implements SessionRepository {
   }
 
   public listRecentSessions(accountId: string, limit = 5): RecentSession[] {
-    const rows = this.db.prepare(`
+    const rows = prepareStmt(this.db, `
       SELECT account_id, character_avatar, character_name, chat_file, active_model_override, last_used_at
       FROM recent_sessions
       WHERE account_id = ?
@@ -400,7 +531,7 @@ export class SqliteTurnRepository implements TurnRepository {
     externalRefs?: Record<string, unknown>;
   }): number {
     const now = nowIso();
-    const result = this.db.prepare(`
+    const result = prepareStmt(this.db, `
       INSERT INTO turn_records (
         account_id, channel, session_key, client_turn_id, request_id, trace_id, operation, status, error_message, external_refs, created_at, updated_at, revoked_at, legacy_message_link_id
       )
@@ -424,7 +555,7 @@ export class SqliteTurnRepository implements TurnRepository {
   }
 
   public getTurnRecordById(id: number): TurnRecord | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT id, account_id, channel, session_key, client_turn_id, request_id, trace_id, operation, status, error_message, external_refs, created_at, updated_at, revoked_at
       FROM turn_records
       WHERE id = ?
@@ -434,7 +565,7 @@ export class SqliteTurnRepository implements TurnRepository {
   }
 
   public findTelegramSendByMessage(params: { accountId: string; chatId: string; messageId: string }): TurnRecord | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT id, account_id, channel, session_key, client_turn_id, request_id, trace_id, operation, status, error_message, external_refs, created_at, updated_at, revoked_at
       FROM turn_records
       WHERE account_id = ?
@@ -451,14 +582,14 @@ export class SqliteTurnRepository implements TurnRepository {
   public recoverInterruptedTurns(): number {
     const now = nowIso();
     // A redo/swipe only re-generates a reply on a turn that was already completed: restore that state.
-    const redo = this.db.prepare(`
+    const redo = prepareStmt(this.db, `
       UPDATE turn_records
       SET status = 'completed',
           error_message = 'interrupted by bridge restart',
           updated_at = ?
       WHERE status = 'started' AND operation IN ('telegram_redo_stream', 'http_redo_stream')
     `).run(now) as { changes?: number | bigint };
-    const rest = this.db.prepare(`
+    const rest = prepareStmt(this.db, `
       UPDATE turn_records
       SET status = 'interrupted',
           error_message = 'bridge restarted while this operation was running',
@@ -486,7 +617,7 @@ export class SqliteTurnRepository implements TurnRepository {
   }): TurnRecord[] {
     const requestedLimit = Math.min(500, Math.max(1, Math.floor(params.limit ?? 50)));
     const scanLimit = Math.min(500, Math.max(50, requestedLimit * 5));
-    const rows = this.db.prepare(`
+    const rows = prepareStmt(this.db, `
       SELECT id, account_id, channel, session_key, client_turn_id, request_id, trace_id, operation, status, error_message, external_refs, created_at, updated_at, revoked_at
       FROM turn_records
       WHERE account_id = ?
@@ -511,7 +642,7 @@ export class SqliteTurnRepository implements TurnRepository {
   }
 
   public updateTurnExternalRefs(id: number, externalRefs: Record<string, unknown>): void {
-    this.db.prepare(`
+    prepareStmt(this.db, `
       UPDATE turn_records
       SET external_refs = ?,
           updated_at = ?
@@ -532,7 +663,7 @@ export class SqliteTurnRepository implements TurnRepository {
       return;
     }
 
-    this.db.prepare(`
+    prepareStmt(this.db, `
       UPDATE turn_records
       SET request_id = ?,
           trace_id = ?,
@@ -555,7 +686,7 @@ export class SqliteTurnRepository implements TurnRepository {
   }
 
   public markTurnRevoked(id: number): void {
-    this.db.prepare(`
+    prepareStmt(this.db, `
       UPDATE turn_records
       SET revoked_at = ?
       WHERE id = ?
@@ -571,7 +702,7 @@ export class SqliteHistorySyncRepository implements HistorySyncRepository {
   }
 
   public getSnapshot(sessionKey: string): HistorySyncSnapshot | null {
-    const header = this.db.prepare(`
+    const header = prepareStmt(this.db, `
       SELECT session_key, avatar, chat_file, history_revision, message_count, last_message_at, preview_message, updated_at
       FROM history_sync_snapshots
       WHERE session_key = ?
@@ -581,7 +712,7 @@ export class SqliteHistorySyncRepository implements HistorySyncRepository {
       return null;
     }
 
-    const items = this.db.prepare(`
+    const items = prepareStmt(this.db, `
       SELECT session_key, sort_index, message_id, turn_id, speaker, text, send_date, is_user
       FROM history_sync_messages
       WHERE session_key = ?
@@ -617,7 +748,7 @@ export class SqliteHistorySyncRepository implements HistorySyncRepository {
 
     this.db.exec("BEGIN");
     try {
-      this.db.prepare(`
+      prepareStmt(this.db, `
         INSERT INTO history_sync_snapshots (
           session_key, avatar, chat_file, history_revision, message_count, last_message_at, preview_message, updated_at
         )
@@ -641,12 +772,12 @@ export class SqliteHistorySyncRepository implements HistorySyncRepository {
         now,
       );
 
-      this.db.prepare(`
+      prepareStmt(this.db, `
         DELETE FROM history_sync_messages
         WHERE session_key = ?
       `).run(params.sessionKey);
 
-      const insertMessage = this.db.prepare(`
+      const insertMessage = prepareStmt(this.db, `
         INSERT INTO history_sync_messages (
           session_key, sort_index, message_id, turn_id, speaker, text, send_date, is_user
         )
@@ -954,6 +1085,8 @@ export function createSqlitePersistence(databasePath: string): {
   renameLegacyTables(db);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS app_metadata (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
@@ -1047,6 +1180,28 @@ export function createSqlitePersistence(databasePath: string): {
   ensureLegacySchema(db);
   ensureCurrentSchema(db);
   migrateLegacyState(db);
+  try {
+    upgradePlaintextTokensIfConfigured(db);
+    runDatabaseMaintenance(db);
+  } catch (error) {
+    console.warn(JSON.stringify({
+      scope: "sqlite_store",
+      event: "startup_maintenance_failed",
+      message: error instanceof Error ? error.message : String(error),
+    }));
+  }
+  const maintenanceTimer = setInterval(() => {
+    try {
+      runDatabaseMaintenance(db);
+    } catch (error) {
+      console.warn(JSON.stringify({
+        scope: "sqlite_store",
+        event: "periodic_maintenance_failed",
+        message: error instanceof Error ? error.message : String(error),
+      }));
+    }
+  }, MAINTENANCE_INTERVAL_MS);
+  maintenanceTimer.unref?.();
 
   return {
     db,
@@ -1057,6 +1212,8 @@ export function createSqlitePersistence(databasePath: string): {
     turnRepository: new SqliteTurnRepository(db),
     historySyncRepository: new SqliteHistorySyncRepository(db),
     close(): void {
+      clearInterval(maintenanceTimer);
+      statementCaches.delete(db);
       try { db.close(); } catch { /* swallow */ }
     },
   };
@@ -1081,7 +1238,7 @@ function parseAllowedUserIdsList(raw: unknown): string[] {
 function parseAccountConfigRow(row: Record<string, unknown>): AccountConfigRecord {
   return {
     accountId: String(row.account_id),
-    telegramBotToken: row.telegram_bot_token ? String(row.telegram_bot_token) : null,
+    telegramBotToken: row.telegram_bot_token ? decryptBotToken(String(row.telegram_bot_token)) : null,
     telegramAllowedUserIds: parseAllowedUserIdsList(row.telegram_allowed_user_ids),
     botEnabled: Boolean(Number(row.bot_enabled ?? 0)),
     compress: {
@@ -1110,7 +1267,7 @@ export class SqliteAccountConfigRepository implements AccountConfigRepository {
   }
 
   public get(accountId: string): AccountConfigRecord | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT account_id, telegram_bot_token, telegram_allowed_user_ids, bot_enabled,
              compress_keep_recent, compress_batch_size, compress_timeout_ms, compress_retry_count, compress_retry_delay_ms,
              tg_inter_message_delay_ms, tg_stream_min_interval_ms, tg_stream_min_delta_chars, tg_advanced_json,
@@ -1125,7 +1282,7 @@ export class SqliteAccountConfigRepository implements AccountConfigRepository {
     const existing = this.get(accountId);
     if (existing) return existing;
     const now = nowIso();
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT OR IGNORE INTO account_configs (account_id, created_at, updated_at)
       VALUES (?, ?, ?)
     `).run(accountId, now, now);
@@ -1147,7 +1304,7 @@ export class SqliteAccountConfigRepository implements AccountConfigRepository {
       },
       updatedAt: nowIso(),
     };
-    this.db.prepare(`
+    prepareStmt(this.db, `
       UPDATE account_configs SET
         telegram_bot_token = ?,
         telegram_allowed_user_ids = ?,
@@ -1164,7 +1321,7 @@ export class SqliteAccountConfigRepository implements AccountConfigRepository {
         updated_at = ?
       WHERE account_id = ?
     `).run(
-      next.telegramBotToken,
+      encryptBotToken(next.telegramBotToken),
       safeJsonStringify(next.telegramAllowedUserIds, "[]"),
       next.botEnabled ? 1 : 0,
       next.compress.keepRecent,
@@ -1183,7 +1340,7 @@ export class SqliteAccountConfigRepository implements AccountConfigRepository {
   }
 
   public listEnabledWithToken(): AccountConfigRecord[] {
-    const rows = this.db.prepare(`
+    const rows = prepareStmt(this.db, `
       SELECT account_id, telegram_bot_token, telegram_allowed_user_ids, bot_enabled,
              compress_keep_recent, compress_batch_size, compress_timeout_ms, compress_retry_count, compress_retry_delay_ms,
              tg_inter_message_delay_ms, tg_stream_min_interval_ms, tg_stream_min_delta_chars, tg_advanced_json,
@@ -1191,11 +1348,11 @@ export class SqliteAccountConfigRepository implements AccountConfigRepository {
       FROM account_configs
       WHERE bot_enabled = 1 AND telegram_bot_token IS NOT NULL AND length(trim(telegram_bot_token)) > 0
     `).all() as Record<string, unknown>[];
-    return rows.map(parseAccountConfigRow);
+    return rows.map(parseAccountConfigRow).filter((cfg) => Boolean(cfg.telegramBotToken?.trim()));
   }
 
   public listAll(): AccountConfigRecord[] {
-    const rows = this.db.prepare(`
+    const rows = prepareStmt(this.db, `
       SELECT account_id, telegram_bot_token, telegram_allowed_user_ids, bot_enabled,
              compress_keep_recent, compress_batch_size, compress_timeout_ms, compress_retry_count, compress_retry_delay_ms,
              tg_inter_message_delay_ms, tg_stream_min_interval_ms, tg_stream_min_delta_chars, tg_advanced_json,
@@ -1207,7 +1364,7 @@ export class SqliteAccountConfigRepository implements AccountConfigRepository {
   }
 
   public remove(accountId: string): void {
-    this.db.prepare(`DELETE FROM account_configs WHERE account_id = ?`).run(accountId);
+    prepareStmt(this.db, `DELETE FROM account_configs WHERE account_id = ?`).run(accountId);
   }
 }
 
@@ -1229,7 +1386,7 @@ export class SqliteBindCodeRepository implements BindCodeRepository {
 
   public upsert(accountId: string, code: string, expiresAt: string): BindCodeRecord {
     const now = nowIso();
-    this.db.prepare(`
+    prepareStmt(this.db, `
       INSERT INTO bind_codes (account_id, code, created_at, expires_at)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(account_id) DO UPDATE SET
@@ -1241,7 +1398,7 @@ export class SqliteBindCodeRepository implements BindCodeRepository {
   }
 
   public getByAccount(accountId: string): BindCodeRecord | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT account_id, code, created_at, expires_at
       FROM bind_codes
       WHERE account_id = ?
@@ -1250,22 +1407,22 @@ export class SqliteBindCodeRepository implements BindCodeRepository {
   }
 
   public consume(accountId: string, code: string, nowIsoStr: string): BindCodeRecord | null {
-    const row = this.db.prepare(`
+    const row = prepareStmt(this.db, `
       SELECT account_id, code, created_at, expires_at
       FROM bind_codes
       WHERE account_id = ? AND code = ? AND expires_at > ?
     `).get(accountId, code, nowIsoStr) as Record<string, unknown> | undefined;
     if (!row) return null;
-    this.db.prepare(`DELETE FROM bind_codes WHERE account_id = ?`).run(accountId);
+    prepareStmt(this.db, `DELETE FROM bind_codes WHERE account_id = ?`).run(accountId);
     return parseBindCodeRow(row);
   }
 
   public deleteByAccount(accountId: string): void {
-    this.db.prepare(`DELETE FROM bind_codes WHERE account_id = ?`).run(accountId);
+    prepareStmt(this.db, `DELETE FROM bind_codes WHERE account_id = ?`).run(accountId);
   }
 
   public deleteExpired(nowIsoStr: string): void {
-    this.db.prepare(`DELETE FROM bind_codes WHERE expires_at <= ?`).run(nowIsoStr);
+    prepareStmt(this.db, `DELETE FROM bind_codes WHERE expires_at <= ?`).run(nowIsoStr);
   }
 }
 

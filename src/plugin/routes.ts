@@ -177,11 +177,13 @@ export function registerRoutes(router: Router, services: AppServices): void {
     const pageUrl = typeof req.body?.pageUrl === "string" ? req.body.pageUrl.slice(0, 500) : null;
     const pageInstanceId = typeof req.body?.pageInstanceId === "string" ? req.body.pageInstanceId.slice(0, 200) : null;
     const activeJobId = typeof req.body?.activeJobId === "string" ? req.body.activeJobId.slice(0, 200) : null;
+    const streamText = typeof req.body?.streamText === "string" ? req.body.streamText.slice(0, 100_000) : null;
     const capabilities = readCapabilities(req.body?.capabilities);
     res.json(services.webRelayService.heartbeat(
       accountId,
       { workerId, relayVersion, pageUrl, pageInstanceId, capabilities },
       activeJobId,
+      streamText,
     ));
   }));
 

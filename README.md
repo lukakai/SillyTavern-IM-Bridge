@@ -202,7 +202,7 @@ RELAY_SUPERVISOR_TOKEN=你的随机控制器Token
 
 升级说明：`turn_records` 新增状态 `cancelled` / `interrupted` / `uncertain`（仅新增取值，无需迁移）和一个索引 `idx_turn_records_client_turn`（`CREATE INDEX IF NOT EXISTS`，向后兼容）。降级回旧版本后，这些新状态的记录会被旧版本当作普通记录读取，不影响聊天数据。
 
-⚠️ **Telegram bot token 在 `account_configs.telegram_bot_token` 字段中以明文存储**。请将 `data/` 目录权限收紧（建议 `chmod 700`）；勿将整个 plugin 目录打包外传。
+⚠️ **Telegram bot token 存储安全**：默认情况下 `account_configs.telegram_bot_token` 以明文存储；若在 SillyTavern 环境变量中配置 `IM_BRIDGE_TOKEN_SECRET=<随机密钥>`，插件会使用 `AES-256-GCM` 对新增与既有明文 Token 自动透明加密落盘（`enc:v1:...`）。仍建议将 `data/` 目录权限收紧（`chmod 700`），勿将整个 plugin 目录直接打包外传。
 
 ## 许可
 

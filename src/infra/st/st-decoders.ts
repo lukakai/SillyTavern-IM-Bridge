@@ -241,8 +241,13 @@ function decodeXuanxiangCardConfig(item: any): XuanxiangCardConfig | null {
 }
 
 export function decodeCharacterCard(payload: unknown, avatar: string): CharacterCardDetails {
-  const items = Array.isArray(payload) ? payload : [];
-  const item = items.find((entry: any) => entry?.avatar === avatar);
+  const item = Array.isArray(payload)
+    ? payload.find((entry: any) => entry?.avatar === avatar)
+    : (payload && typeof payload === "object" && !("error" in (payload as Record<string, unknown>))
+      && (((payload as any).avatar && (payload as any).avatar === avatar)
+        || (!(payload as any).avatar && Boolean((payload as any).name || (payload as any).data?.name)))
+      ? { ...(payload as Record<string, unknown>), avatar }
+      : null);
 
   if (!item) {
     throw createStPayloadError("CHARACTER_NOT_FOUND", `Character not found: ${avatar}`);

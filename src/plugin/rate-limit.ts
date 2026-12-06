@@ -10,11 +10,18 @@ export interface RateLimitOptions {
   max: number;
 }
 
+const BUCKET_SWEEP_THRESHOLD = 500;
+
 export function createRateLimiter(options: RateLimitOptions): RequestHandler {
   const buckets = new Map<string, Bucket>();
   return (req: Request, res: Response, next: NextFunction): void => {
     const key = req.stCtx?.handle ?? req.ip ?? "unknown";
     const now = Date.now();
+    if (buckets.size > BUCKET_SWEEP_THRESHOLD) {
+      for (const [entryKey, entry] of buckets) {
+        if (entry.resetAt <= now) buckets.delete(entryKey);
+      }
+    }
     const bucket = buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       buckets.set(key, { count: 1, resetAt: now + options.windowMs });

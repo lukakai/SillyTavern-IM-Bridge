@@ -86,15 +86,71 @@ function buildAssistantOpeningMessage(characterName: string, text: string, snaps
   }, snapshot);
 }
 
+const DEFAULT_LIST_CACHE_TTL_MS = 10_000;
+const DEFAULT_CHAT_SCAN_CONCURRENCY = 6;
+
+async function mapSettledWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  if (items.length === 0) return [];
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  let cursor = 0;
+  const limit = Math.max(1, Math.min(items.length, Math.floor(concurrency)));
+  await Promise.all(Array.from({ length: limit }, async () => {
+    while (true) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) return;
+      try {
+        results[index] = { status: "fulfilled", value: await worker(items[index]!) };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  }));
+  return results;
+}
+
 export class CharacterService {
   private readonly stClient: StClient;
+  private readonly listCacheTtlMs: number;
+  private readonly chatScanConcurrency: number;
+  private listCache: { expiresAt: number; items: CharacterSummary[] } | null = null;
+  private listInFlight: Promise<CharacterSummary[]> | null = null;
 
-  public constructor(stClient: StClient) {
+  public constructor(
+    stClient: StClient,
+    options: { listCacheTtlMs?: number; chatScanConcurrency?: number } = {},
+  ) {
     this.stClient = stClient;
+    this.listCacheTtlMs = Math.max(0, options.listCacheTtlMs ?? DEFAULT_LIST_CACHE_TTL_MS);
+    this.chatScanConcurrency = Math.max(1, options.chatScanConcurrency ?? DEFAULT_CHAT_SCAN_CONCURRENCY);
   }
 
-  public listCharacters(): Promise<CharacterSummary[]> {
-    return this.stClient.listCharacters();
+  public invalidateCache(): void {
+    this.listCache = null;
+  }
+
+  public async listCharacters(): Promise<CharacterSummary[]> {
+    const now = Date.now();
+    if (this.listCache && this.listCache.expiresAt > now) {
+      return structuredClone(this.listCache.items);
+    }
+    if (this.listInFlight) {
+      return structuredClone(await this.listInFlight);
+    }
+    const pending = this.stClient.listCharacters().then((items) => {
+      if (this.listCacheTtlMs > 0) {
+        this.listCache = { expiresAt: Date.now() + this.listCacheTtlMs, items };
+      }
+      return items;
+    }).finally(() => {
+      if (this.listInFlight === pending) this.listInFlight = null;
+    });
+    this.listInFlight = pending;
+    return structuredClone(await pending);
   }
 
   public getCharacterCard(avatar: string): Promise<CharacterCardDetails> {
@@ -107,8 +163,10 @@ export class CharacterService {
 
   public async addRecentSessionPreviews(items: RecentSession[]): Promise<RecentSessionPreview[]> {
     const avatars = Array.from(new Set(items.map((item) => item.characterAvatar)));
-    const results = await Promise.allSettled(
-      avatars.map(async (avatar) => ({ avatar, chats: await this.stClient.listCharacterChats(avatar) })),
+    const results = await mapSettledWithConcurrency(
+      avatars,
+      this.chatScanConcurrency,
+      async (avatar) => ({ avatar, chats: await this.stClient.listCharacterChats(avatar) }),
     );
     const chatsByAvatar = new Map<string, ChatSearchResult[]>();
     for (const result of results) {
@@ -139,16 +197,18 @@ export class CharacterService {
   }
 
   public async listAllChats(): Promise<StoredChatSession[]> {
-    const characters = await this.stClient.listCharacters();
-    const results = await Promise.allSettled(
-      characters.map(async (character) => {
+    const characters = await this.listCharacters();
+    const results = await mapSettledWithConcurrency(
+      characters,
+      this.chatScanConcurrency,
+      async (character) => {
         const chats = await this.stClient.listCharacterChats(character.avatar);
         return chats.map((chat) => ({
           ...chat,
           avatar: character.avatar,
           characterName: character.name,
         }));
-      }),
+      },
     );
 
     return results
@@ -182,6 +242,7 @@ export class CharacterService {
         buildAssistantOpeningMessage(card.name, openingText, mvu?.snapshot ?? mvuContext?.snapshot ?? null),
       ],
     });
+    this.invalidateCache();
 
     return {
       avatar,
