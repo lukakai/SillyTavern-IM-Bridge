@@ -6,6 +6,7 @@ export type TurnOperation =
   | "telegram_revoke"
   | "telegram_redo_stream"
   | "telegram_compress"
+  | "telegram_fork"
   | "http_send"
   | "http_undo"
   | "http_send_stream"

@@ -174,6 +174,58 @@ export function decodeCatOptionCopyCallback(
   return null;
 }
 
+export function encodeCatOptionForkCallback(target: CatOptionCallbackTarget): string {
+  if (target.kind === "turn") {
+    return `opt:f:t:${target.recordId}`;
+  }
+  if (target.kind === "msg") {
+    const cleanHash = target.messageHash.trim().slice(0, 12) || "tail";
+    return cleanHash === "tail" ? "opt:f:tail" : `opt:f:m:${cleanHash}`;
+  }
+  return "opt:f:tail";
+}
+
+export function decodeCatOptionForkCallback(
+  data: string,
+): DecodedCatOptionCallback["target"] | null {
+  const turnMatch = data.match(/^opt:f:t:(\d+)$/);
+  if (turnMatch) {
+    const recordId = Number(turnMatch[1]);
+    if (!Number.isSafeInteger(recordId) || recordId <= 0) return null;
+    return { kind: "turn", recordId };
+  }
+  const msgMatch = data.match(/^opt:f:m:([a-f0-9]{6,16})$/i);
+  if (msgMatch) {
+    return { kind: "msg", messageHash: msgMatch[1].toLowerCase() };
+  }
+  if (data === "opt:f:tail") {
+    return { kind: "tail" };
+  }
+  return null;
+}
+
+export type ForkControlAction = "new" | "br" | "src";
+
+export interface DecodedForkControlCallback {
+  action: ForkControlAction;
+  forkRecordId: number;
+}
+
+export function encodeForkControlCallback(action: ForkControlAction, forkRecordId: number): string {
+  return `fork:${action}:${forkRecordId}`;
+}
+
+export function decodeForkControlCallback(data: string): DecodedForkControlCallback | null {
+  const match = data.match(/^fork:(new|br|src):(\d+)$/);
+  if (!match) return null;
+  const forkRecordId = Number(match[2]);
+  if (!Number.isSafeInteger(forkRecordId) || forkRecordId <= 0) return null;
+  return {
+    action: match[1] as ForkControlAction,
+    forkRecordId,
+  };
+}
+
 export function encodeCatOptionCallback(target: CatOptionCallbackTarget, optionIndex: number): string {
   const safeIndex = Math.max(0, Math.floor(optionIndex));
   if (target.kind === "turn") {
@@ -219,6 +271,7 @@ export function decodeCatOptionCallback(data: string): DecodedCatOptionCallback 
 export interface RenderCatOptionsKeyboardOptions {
   selectedIndex?: number | null;
   includeCopyDraftButton?: boolean;
+  includeForkButton?: boolean;
 }
 
 export function renderCatOptionsKeyboard(
@@ -231,6 +284,7 @@ export function renderCatOptionsKeyboard(
     ? keyboardOptions.selectedIndex
     : null;
   const includeCopy = keyboardOptions.includeCopyDraftButton !== false;
+  const includeFork = keyboardOptions.includeForkButton !== false;
   const keyboard = new InlineKeyboard();
   options.forEach((optionText, index) => {
     keyboard
@@ -240,10 +294,87 @@ export function renderCatOptionsKeyboard(
       )
       .row();
   });
-  if (includeCopy) {
-    keyboard.text("✏️ 复制文本微调", encodeCatOptionCopyCallback(target)).row();
+  if (includeCopy || includeFork) {
+    if (includeCopy) {
+      keyboard.text(includeFork ? "✏️ 复制微调" : "✏️ 复制文本微调", encodeCatOptionCopyCallback(target));
+    }
+    if (includeFork) {
+      keyboard.text("🌿 分支试玩", encodeCatOptionForkCallback(target));
+    }
+    keyboard.row();
   }
   return keyboard;
+}
+
+export function renderForkCheckpointCard(params: {
+  forkRecordId: number;
+  characterName: string;
+  sourceChatFile: string;
+  branchChatFile: string;
+  sourceTurnId?: string | null;
+  sliced: boolean;
+  catOptions?: string[] | null;
+  branchLatestMessageId?: string | null;
+}): {
+  text: string;
+  entities: Array<{ type: "bold" | "code"; offset: number; length: number }>;
+  keyboard: InlineKeyboard;
+} {
+  const header = "🌿 已创建平行分支并自动切换";
+  let text = header;
+  const entities: Array<{ type: "bold" | "code"; offset: number; length: number }> = [
+    { type: "bold", offset: 0, length: header.length },
+  ];
+
+  const appendCodeLine = (prefix: string, codeValue: string, suffix = "") => {
+    text += `\n${prefix}`;
+    entities.push({ type: "code", offset: text.length, length: codeValue.length });
+    text += codeValue;
+    if (suffix) text += suffix;
+  };
+
+  text += `\n👤 角色：${params.characterName}`;
+  appendCodeLine("📍 当前分支：", params.branchChatFile);
+  const turnNote = params.sliced
+    ? `（已回溯至 ${params.sourceTurnId ?? "该分叉轮"}，原线后续剧情完好保留）`
+    : `（${params.sourceTurnId ? `${params.sourceTurnId}，` : ""}原存档完好保留）`;
+  appendCodeLine("🔖 原分叉点：", params.sourceChatFile, turnNote);
+
+  const hasOptions = Boolean(params.catOptions && params.catOptions.length > 0);
+  if (hasOptions) {
+    text += "\n\n💡 直接点下方选项即可在本分支试看走向；试完想看其他选项，点「🌿 回分叉点另开新线」即可（本分支会完整保留在 /hist）：";
+  } else {
+    text += "\n\n💡 现在可直接发送消息体验本分支；想试其他走向点「🌿 回分叉点另开新线」即可：";
+  }
+
+  const keyboard = new InlineKeyboard();
+  if (hasOptions && params.catOptions) {
+    const branchTarget: CatOptionCallbackTarget = params.branchLatestMessageId
+      ? { kind: "msg", messageHash: params.branchLatestMessageId.slice(0, 10) }
+      : { kind: "tail" };
+    const optionKeyboard = renderCatOptionsKeyboard(params.catOptions, branchTarget, {
+      includeCopyDraftButton: true,
+      includeForkButton: false,
+    });
+    if (optionKeyboard) {
+      for (const row of optionKeyboard.inline_keyboard) {
+        for (const btn of row) {
+          if ("callback_data" in btn && btn.callback_data) {
+            keyboard.text(btn.text, btn.callback_data);
+          }
+        }
+        keyboard.row();
+      }
+    }
+  }
+
+  keyboard
+    .text("🌿 回分叉点另开新线", encodeForkControlCallback("new", params.forkRecordId))
+    .row()
+    .text("📂 切到此分支", encodeForkControlCallback("br", params.forkRecordId))
+    .text("📂 切回原存档", encodeForkControlCallback("src", params.forkRecordId));
+
+  return { text, entities, keyboard };
 }
 
 export function renderCatOptionsCopyMessage(options: string[]): {

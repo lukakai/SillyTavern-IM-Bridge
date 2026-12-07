@@ -67,11 +67,14 @@ import {
   createStoredCatOptions,
   decodeCatOptionCallback,
   decodeCatOptionCopyCallback,
+  decodeCatOptionForkCallback,
+  decodeForkControlCallback,
   decodeStoredCatOptions,
   extractCatOptions,
   formatOptionBadge,
   renderCatOptionsCopyMessage,
   renderCatOptionsKeyboard,
+  renderForkCheckpointCard,
 } from "./cat-options";
 import {
   renderWorldBookChangePreview,
@@ -1108,6 +1111,117 @@ function getActiveSessionMessage(chatId: number | undefined, accountId: string, 
   };
 }
 
+async function createAndBindSessionFork(params: {
+  ctx: BotContext;
+  deps: AppServices;
+  botCtx: BotInstanceContext;
+  accountId: string;
+  telegramChatId: string;
+  avatar: string;
+  characterName: string;
+  sourceChatFile: string;
+  upToMessageId?: string | null;
+  sourceTurnId?: string | null;
+  branchLabel?: string | null;
+  fallbackCatOptions?: string[] | null;
+}): Promise<void> {
+  const forkResult = await params.deps.characterService.forkChatSession({
+    avatar: params.avatar,
+    characterName: params.characterName,
+    sourceChatFile: params.sourceChatFile,
+    upToMessageId: params.upToMessageId ?? null,
+    branchLabel: params.branchLabel ?? null,
+  });
+
+  params.deps.sessionService.setActiveSession(
+    params.accountId,
+    forkResult.avatar,
+    forkResult.characterName,
+    forkResult.branchChatFile,
+  );
+
+  const liveCatOptions = forkResult.latestRecord && !forkResult.latestRecord.isUser
+    ? extractCatOptions(forkResult.latestRecord.text).options
+    : null;
+  const catOptions = liveCatOptions ?? params.fallbackCatOptions ?? null;
+  const effectiveTurnId = params.sourceTurnId ?? forkResult.latestRecord?.turnId ?? null;
+
+  const requestId = createRequestId();
+  const forkRecordId = params.deps.repositories.turnRepository.createTurnRecord({
+    accountId: params.accountId,
+    channel: "telegram",
+    sessionKey: buildSessionKey(forkResult.avatar, forkResult.branchChatFile),
+    requestId,
+    traceId: requestId,
+    operation: "telegram_fork",
+    status: "completed",
+    externalRefs: {
+      chatId: params.telegramChatId,
+      characterAvatar: forkResult.avatar,
+      characterName: forkResult.characterName,
+      sourceChatFile: forkResult.sourceChatFile,
+      sourceMessageId: params.upToMessageId ?? forkResult.latestRecord?.messageId ?? null,
+      sourceTurnId: effectiveTurnId,
+      branchChatFile: forkResult.branchChatFile,
+      sliced: forkResult.sliced,
+      catOptions,
+    },
+  });
+
+  const card = renderForkCheckpointCard({
+    forkRecordId,
+    characterName: forkResult.characterName,
+    sourceChatFile: forkResult.sourceChatFile,
+    branchChatFile: forkResult.branchChatFile,
+    sourceTurnId: effectiveTurnId,
+    sliced: forkResult.sliced,
+    catOptions,
+    branchLatestMessageId: forkResult.latestRecord?.messageId ?? null,
+  });
+
+  await params.botCtx.sender.reply(params.ctx, card.text, {
+    entities: card.entities,
+    replyMarkup: card.keyboard,
+    priority: "normal",
+  });
+}
+
+async function switchToSavedForkSession(params: {
+  ctx: BotContext;
+  deps: AppServices;
+  botCtx: BotInstanceContext;
+  accountId: string;
+  avatar: string;
+  characterName: string;
+  targetChatFile: string;
+  headerLabel: string;
+}): Promise<boolean> {
+  let latestRecord: Awaited<ReturnType<typeof params.deps.stClient.getLatestDialogueRecord>> = null;
+  try {
+    latestRecord = await params.deps.stClient.getLatestDialogueRecord(params.avatar, params.targetChatFile);
+  } catch {
+    return false;
+  }
+
+  params.deps.sessionService.setActiveSession(
+    params.accountId,
+    params.avatar,
+    params.characterName,
+    params.targetChatFile,
+  );
+  const updatedState = params.deps.sessionService.getActiveSession(params.accountId);
+  if (updatedState) {
+    const runtime = await buildCurrentRuntimeDisplay(params.accountId, params.deps);
+    await replyRenderedResponse(
+      params.ctx,
+      params.botCtx,
+      renderCurrentStateRich(updatedState, latestRecord, runtime, params.headerLabel),
+    );
+  } else {
+    await replyText(params.ctx, params.botCtx, `${params.headerLabel}\n当前会话：${params.targetChatFile}`);
+  }
+  return true;
+}
 function getLatestTelegramTurn(deps: AppServices, accountId: string, chatId: string, avatar: string, chatFile: string) {
   return getLatestTelegramTurns(deps, accountId, chatId, avatar, chatFile, 1)[0] ?? null;
 }
@@ -2626,6 +2740,42 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
     await replyGreetingSelection(ctx, deps, botCtx, accountId, 0);
   });
 
+  bot.command(["fork", "branch"], async (ctx) => {
+    const userId = await requireAuthorized(ctx, deps, botCtx);
+    if (!userId || !ctx.chat?.id) return;
+
+    const accountId = getAccountId(userId, deps, botCtx);
+    const state = deps.sessionService.getActiveSession(accountId);
+    if (!state?.activeCharacterAvatar || !state.activeCharacterName || !state.activeChatFile) {
+      await replyText(ctx, botCtx, "当前没有绑定角色和会话，请先使用 /sync 或 /chars 选择会话后再创建分支。");
+      return;
+    }
+    const activeSessionKey = buildSessionKey(state.activeCharacterAvatar, state.activeChatFile);
+    const opKey = swipeOperationKey(accountId, state.activeCharacterAvatar, state.activeChatFile);
+    if (activeSwipeOperations.has(opKey) || deps.generationRegistry.hasActive(accountId, activeSessionKey)) {
+      await replyText(ctx, botCtx, "当前有生成任务正在进行，请等待完成或发送 /stop 后再创建分支。", { priority: "critical" });
+      return;
+    }
+
+    const rawLabel = (ctx.message?.text ?? "").split(/\s+/).slice(1).join(" ").trim() || null;
+    try {
+      await createAndBindSessionFork({
+        ctx,
+        deps,
+        botCtx,
+        accountId,
+        telegramChatId: String(ctx.chat.id),
+        avatar: state.activeCharacterAvatar,
+        characterName: state.activeCharacterName,
+        sourceChatFile: state.activeChatFile,
+        branchLabel: rawLabel,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await replyText(ctx, botCtx, `创建平行分支失败：${message}`, { priority: "critical" });
+    }
+  });
+
   bot.on("callback_query:data", async (ctx) => {
     const userId = await requireAuthorized(ctx, deps, botCtx);
     if (!userId) {
@@ -3088,6 +3238,168 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
         }
       } finally {
         activeSwipeOperations.delete(operationKey);
+      }
+      return;
+    }
+
+    if (data.startsWith("fork:")) {
+      const forkControl = decodeForkControlCallback(data);
+      const chatId = ctx.chat?.id;
+      if (!forkControl || !chatId) {
+        await ctx.answerCallbackQuery({ text: "这个分支操作已失效" });
+        return;
+      }
+
+      const forkRecord = deps.repositories.turnRepository.getTurnRecordById(forkControl.forkRecordId);
+      if (
+        !forkRecord
+        || forkRecord.accountId !== accountId
+        || forkRecord.channel !== "telegram"
+        || forkRecord.operation !== "telegram_fork"
+        || String(forkRecord.externalRefs.chatId ?? "") !== String(chatId)
+      ) {
+        await ctx.answerCallbackQuery({ text: "未找到对应的分支存档记录" });
+        return;
+      }
+
+      const active = deps.sessionService.getActiveSession(accountId);
+      if (active?.activeCharacterAvatar && active.activeChatFile) {
+        const activeKey = buildSessionKey(active.activeCharacterAvatar, active.activeChatFile);
+        const opKey = swipeOperationKey(accountId, active.activeCharacterAvatar, active.activeChatFile);
+        if (activeSwipeOperations.has(opKey) || deps.generationRegistry.hasActive(accountId, activeKey)) {
+          await ctx.answerCallbackQuery({ text: "当前有生成正在进行，请等待完成或 /stop 后再切换分支" });
+          return;
+        }
+      }
+
+      const avatar = stringOrNull(forkRecord.externalRefs.characterAvatar);
+      const characterName = stringOrNull(forkRecord.externalRefs.characterName);
+      const sourceChatFile = stringOrNull(forkRecord.externalRefs.sourceChatFile);
+      const branchChatFile = stringOrNull(forkRecord.externalRefs.branchChatFile);
+      if (!avatar || !characterName || !sourceChatFile || !branchChatFile) {
+        await ctx.answerCallbackQuery({ text: "分支记录数据不完整" });
+        return;
+      }
+
+      try {
+        if (forkControl.action === "new") {
+          await ctx.answerCallbackQuery({ text: "正在从原分叉点另开新线…" });
+          await createAndBindSessionFork({
+            ctx,
+            deps,
+            botCtx,
+            accountId,
+            telegramChatId: String(chatId),
+            avatar,
+            characterName,
+            sourceChatFile,
+            upToMessageId: stringOrNull(forkRecord.externalRefs.sourceMessageId),
+            sourceTurnId: stringOrNull(forkRecord.externalRefs.sourceTurnId),
+            fallbackCatOptions: decodeStoredCatOptions(forkRecord.externalRefs.catOptions),
+          });
+          return;
+        }
+
+        const targetChatFile = forkControl.action === "br" ? branchChatFile : sourceChatFile;
+        const headerLabel = forkControl.action === "br"
+          ? "🌿 已切换到平行分支存档"
+          : "🔖 已切回原分叉存档";
+        await ctx.answerCallbackQuery({ text: headerLabel });
+        const switched = await switchToSavedForkSession({
+          ctx,
+          deps,
+          botCtx,
+          accountId,
+          avatar,
+          characterName,
+          targetChatFile,
+          headerLabel,
+        });
+        if (!switched) {
+          await replyText(ctx, botCtx, `切换失败：存档「${targetChatFile}」不存在或已被删除。`, { priority: "critical" });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await replyText(ctx, botCtx, `分支操作失败：${message}`, { priority: "critical" });
+      }
+      return;
+    }
+
+    if (data.startsWith("opt:f:")) {
+      const forkTarget = decodeCatOptionForkCallback(data);
+      const chatId = ctx.chat?.id;
+      if (!forkTarget || !chatId) {
+        await ctx.answerCallbackQuery({ text: "这个分支按钮已经失效" });
+        return;
+      }
+
+      const active = deps.sessionService.getActiveSession(accountId);
+      if (active?.activeCharacterAvatar && active.activeChatFile) {
+        const activeKey = buildSessionKey(active.activeCharacterAvatar, active.activeChatFile);
+        const opKey = swipeOperationKey(accountId, active.activeCharacterAvatar, active.activeChatFile);
+        if (activeSwipeOperations.has(opKey) || deps.generationRegistry.hasActive(accountId, activeKey)) {
+          await ctx.answerCallbackQuery({ text: "当前有生成正在进行，请等待完成或 /stop 后再开分支" });
+          return;
+        }
+      }
+
+      let avatar: string | null = null;
+      let characterName: string | null = null;
+      let sourceChatFile: string | null = null;
+      let upToMessageId: string | null = null;
+      let sourceTurnId: string | null = null;
+      let fallbackCatOptions: string[] | null = null;
+
+      if (forkTarget.kind === "turn") {
+        const turn = deps.repositories.turnRepository.getTurnRecordById(forkTarget.recordId);
+        if (
+          !turn
+          || turn.accountId !== accountId
+          || turn.channel !== "telegram"
+          || turn.revokedAt
+          || String(turn.externalRefs.chatId ?? "") !== String(chatId)
+        ) {
+          await ctx.answerCallbackQuery({ text: "这个分叉节点已经失效" });
+          return;
+        }
+        avatar = stringOrNull(turn.externalRefs.characterAvatar) ?? active?.activeCharacterAvatar ?? null;
+        characterName = stringOrNull(turn.externalRefs.characterName) ?? active?.activeCharacterName ?? null;
+        sourceChatFile = stringOrNull(turn.externalRefs.chatFile) ?? active?.activeChatFile ?? null;
+        upToMessageId = stringOrNull(turn.externalRefs.latestMessageId);
+        sourceTurnId = stringOrNull(turn.externalRefs.latestTurnId);
+        fallbackCatOptions = decodeStoredCatOptions(turn.externalRefs.catOptions);
+      } else {
+        avatar = active?.activeCharacterAvatar ?? null;
+        characterName = active?.activeCharacterName ?? null;
+        sourceChatFile = active?.activeChatFile ?? null;
+        if (forkTarget.kind === "msg") {
+          upToMessageId = forkTarget.messageHash;
+        }
+      }
+
+      if (!avatar || !characterName || !sourceChatFile) {
+        await ctx.answerCallbackQuery({ text: "当前没有绑定会话，请先使用 /sync 或 /chars" });
+        return;
+      }
+
+      try {
+        await ctx.answerCallbackQuery({ text: "正在创建平行分支…" });
+        await createAndBindSessionFork({
+          ctx,
+          deps,
+          botCtx,
+          accountId,
+          telegramChatId: String(chatId),
+          avatar,
+          characterName,
+          sourceChatFile,
+          upToMessageId,
+          sourceTurnId,
+          fallbackCatOptions,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await replyText(ctx, botCtx, `创建平行分支失败：${message}`, { priority: "critical" });
       }
       return;
     }

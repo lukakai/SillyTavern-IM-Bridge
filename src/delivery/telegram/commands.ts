@@ -7,6 +7,7 @@ export const BOT_COMMANDS: BotCommand[] = [
   { command: "chars", description: "选择角色" },
   { command: "hist", description: "查看历史会话" },
   { command: "new", description: "新建会话" },
+  { command: "fork", description: "克隆当前进度为平行分支试玩" },
   { command: "now", description: "查看当前会话与真实运行配置" },
   { command: "last", description: "查看最后一轮" },
   { command: "stop", description: "停止当前正在生成的回复" },

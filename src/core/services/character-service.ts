@@ -4,13 +4,19 @@ import type {
   CharacterSummary,
   ChatMessage,
   ChatSearchResult,
+  LatestDialogueRecord,
   RecentSession,
   RecentSessionPreview,
   StWorkspaceStatus,
   StoredChatSession,
 } from "../models/index";
 import { StClient } from "../../infra/st/st-client";
-import { normalizeChatFileName, timestampToMillis } from "../../infra/st/st-chat-mapper";
+import {
+  normalizeChatFileName,
+  pickLatestDialogueRecord,
+  timestampToMillis,
+  toDialogueRecord,
+} from "../../infra/st/st-chat-mapper";
 import { AppError } from "../../shared/errors/app-error";
 import { attachMvuSnapshot, createMvuTurnContext, processMvuReply } from "./mvu-service";
 
@@ -53,6 +59,61 @@ function buildChatFileId(characterName: string, now = new Date()): string {
     pad(now.getMilliseconds(), 3),
     "ms",
   ].join("");
+}
+
+function sanitizeChatFileSegment(input: string, maxCodePoints = 32): string {
+  const cleaned = input
+    .replace(/[/\\:*?"<>|.\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const points = Array.from(cleaned);
+  return points.length > maxCodePoints ? points.slice(0, maxCodePoints).join("").trim() : cleaned;
+}
+
+export function buildBranchChatFileId(
+  characterName: string,
+  branchLabel?: string | null,
+  now = new Date(),
+): string {
+  const safeName = sanitizeChatFileSegment(characterName, 40) || "New Chat";
+  const safeLabel = branchLabel ? sanitizeChatFileSegment(branchLabel, 20) : "";
+  return [
+    safeName,
+    " - 分支",
+    safeLabel ? ` ${safeLabel}` : "",
+    " ",
+    pad(now.getMonth() + 1),
+    "-",
+    pad(now.getDate()),
+    "@",
+    pad(now.getHours()),
+    "h",
+    pad(now.getMinutes()),
+    "m",
+    pad(now.getSeconds()),
+    "s",
+    pad(now.getMilliseconds(), 3),
+    "ms",
+  ].join("");
+}
+
+export interface ForkChatSessionParams {
+  avatar: string;
+  characterName: string;
+  sourceChatFile: string;
+  /** Optional full or prefix SHA-1 messageId to slice the cloned chat up to (inclusive). */
+  upToMessageId?: string | null;
+  branchLabel?: string | null;
+}
+
+export interface ForkChatSessionResult {
+  avatar: string;
+  characterName: string;
+  sourceChatFile: string;
+  branchChatFile: string;
+  sliced: boolean;
+  messageCount: number;
+  latestRecord: LatestDialogueRecord | null;
 }
 
 function buildChatMetadata(userName: string, characterName: string): ChatMessage {
@@ -382,6 +443,77 @@ export class CharacterService {
       messageCount: 1,
       lastMessageAt: new Date().toISOString(),
       previewMessage: openingText,
+    };
+  }
+
+  public async forkChatSession(params: ForkChatSessionParams): Promise<ForkChatSessionResult> {
+    const cleanSourceFile = params.sourceChatFile.replace(/\.jsonl$/i, "").trim();
+    if (!cleanSourceFile) {
+      throw new AppError("CHAT_FILE_REQUIRED", "源会话文件名不能为空。", 400);
+    }
+
+    const messages = await this.stClient.getChatMessages(params.avatar, cleanSourceFile);
+    if (messages.length === 0) {
+      throw new AppError("CHAT_EMPTY", "当前会话为空，无法创建平行分支。", 400);
+    }
+
+    let endExclusive = messages.length;
+    let sliced = false;
+    const targetPrefix = params.upToMessageId?.trim().toLowerCase() ?? "";
+    if (targetPrefix) {
+      let matchedIndex = -1;
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const record = toDialogueRecord(params.avatar, cleanSourceFile, messages[index], index, messages);
+        if (record && record.messageId.toLowerCase().startsWith(targetPrefix)) {
+          matchedIndex = index;
+          break;
+        }
+      }
+      if (matchedIndex < 0) {
+        throw new AppError(
+          "FORK_TARGET_NOT_FOUND",
+          "在当前会话中未找到该分叉节点（可能已被撤回或切到了其他会话），请先发 /sync 同步。",
+          409,
+        );
+      }
+      if (matchedIndex + 1 < messages.length) {
+        endExclusive = matchedIndex + 1;
+        sliced = true;
+      }
+    }
+
+    const cloned: ChatMessage[] = structuredClone(messages.slice(0, endExclusive));
+    const first = cloned[0] as Record<string, unknown> | undefined;
+    if (first && typeof first === "object" && !("mes" in first) && first.chat_metadata && typeof first.chat_metadata === "object") {
+      const existingMeta = first.chat_metadata as Record<string, unknown>;
+      first.chat_metadata = {
+        ...existingMeta,
+        integrity: crypto.randomUUID(),
+        chat_id_hash: Date.now(),
+        main_chat: typeof existingMeta.main_chat === "string" && existingMeta.main_chat.trim()
+          ? existingMeta.main_chat
+          : cleanSourceFile,
+      };
+    }
+
+    const branchChatFile = buildBranchChatFileId(params.characterName, params.branchLabel);
+    await this.stClient.saveChat({
+      avatar: params.avatar,
+      characterName: params.characterName,
+      chatFile: branchChatFile,
+      chat: cloned,
+    });
+    this.invalidateCache();
+
+    const latestRecord = pickLatestDialogueRecord(params.avatar, branchChatFile, cloned);
+    return {
+      avatar: params.avatar,
+      characterName: params.characterName,
+      sourceChatFile: cleanSourceFile,
+      branchChatFile,
+      sliced,
+      messageCount: cloned.length,
+      latestRecord,
     };
   }
 }

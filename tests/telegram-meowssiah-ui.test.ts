@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AppServices } from "../src/plugin/build-services";
+import { CharacterService } from "../src/core/services/character-service";
 import { GenerationRegistry } from "../src/core/services/generation-registry";
+import { toDialogueRecord } from "../src/infra/st/st-chat-mapper";
 import { registerHandlers, renderRelayStatus, type BotInstanceContext } from "../src/delivery/telegram/handlers";
 import {
   decodeCatOptionCallback,
   decodeCatOptionCopyCallback,
+  decodeCatOptionForkCallback,
+  decodeForkControlCallback,
   extractCatOptions,
   formatOptionButtonLabel,
 } from "../src/delivery/telegram/cat-options";
@@ -137,12 +141,12 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
     expect(boldTexts).toContain("②");
     expect(boldTexts).toContain("③");
 
-    // Verify 3 option rows + 1 copy-to-edit row (< 64 bytes each)
+    // Verify 3 option rows + 1 action row ([copy-to-edit, fork-trial]) (< 64 bytes each)
     const rows = rendered.keyboard?.inline_keyboard ?? [];
     expect(rows).toHaveLength(4);
-    const callbacks = rows.map((row) => (row[0] as { text: string; callback_data: string }).callback_data);
-    expect(callbacks).toEqual(["opt:t:88:0", "opt:t:88:1", "opt:t:88:2", "opt:e:t:88"]);
-    for (const cb of callbacks) {
+    const flatCallbacks = rows.flatMap((row) => row.map((btn) => (btn as { text: string; callback_data: string }).callback_data));
+    expect(flatCallbacks).toEqual(["opt:t:88:0", "opt:t:88:1", "opt:t:88:2", "opt:e:t:88", "opt:f:t:88"]);
+    for (const cb of flatCallbacks) {
       expect(Buffer.byteLength(cb, "utf8")).toBeLessThanOrEqual(64);
     }
   });
@@ -160,6 +164,14 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
     expect(decodeCatOptionCopyCallback("opt:e:m:9f8e7d6c5b")).toEqual({
       kind: "msg",
       messageHash: "9f8e7d6c5b",
+    });
+    expect(decodeCatOptionForkCallback("opt:f:m:9f8e7d6c5b")).toEqual({
+      kind: "msg",
+      messageHash: "9f8e7d6c5b",
+    });
+    expect(decodeForkControlCallback("fork:new:362")).toEqual({
+      action: "new",
+      forkRecordId: 362,
     });
     const selectedLabel = formatOptionButtonLabel(1, "🥰选择第二项测试", 24, true);
     expect(selectedLabel).toBe("✅ ② 🥰选择第二项测试");
@@ -240,11 +252,12 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
       "✅ 已同步到酒馆当前会话",
     );
 
-    expect(syncRender.keyboard?.inline_keyboard.map((r) => (r[0] as any).callback_data)).toEqual([
+    expect(syncRender.keyboard?.inline_keyboard.flatMap((r) => r.map((b: any) => b.callback_data))).toEqual([
       "opt:m:9f8e7d6c5b:0",
       "opt:m:9f8e7d6c5b:1",
       "opt:m:9f8e7d6c5b:2",
       "opt:e:m:9f8e7d6c5b",
+      "opt:f:m:9f8e7d6c5b",
     ]);
 
     const lastRender = renderLastTurnRich({
@@ -466,5 +479,201 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
     expect(text).toContain("Unraid 容器网页中继 (sillytavern-relay)：");
     expect(text).toContain("中继版本：1.4.6");
     expect(text).toContain("运行指标：内存 340 MiB · 已运行 2 小时 18 分");
+  });
+
+  it("clones and retroactively slices chats into parallel branches and supports 1-click timeline switching", async () => {
+    const savedChats = new Map<string, any[]>();
+    const mainChatId = "204号房·三位一体 - 2026-11-30@16h44m10s480ms";
+    const mainMessages: any[] = [
+      { chat_metadata: { integrity: "orig-uuid", timedWorldInfo: { sticky: {} } }, user_name: "安澜", character_name: "204号房·三位一体" },
+      { name: "安澜", is_user: true, is_system: false, send_date: "2026-12-07T06:00:00Z", mes: "上三楼露台吃草莓" },
+      { name: "204号房·三位一体", is_user: false, is_system: false, send_date: "2026-12-07T06:01:00Z", mes: SAMPLE_MEOWSSIAH_REPLY },
+      { name: "安澜", is_user: true, is_system: false, send_date: "2026-12-07T06:05:00Z", mes: "已选了第一条线继续聊" },
+      { name: "204号房·三位一体", is_user: false, is_system: false, send_date: "2026-12-07T06:06:00Z", mes: "<game>第一条线后续剧情。</game>" },
+    ];
+    savedChats.set(mainChatId, mainMessages);
+
+    const turn1Record = toDialogueRecord("204.png", mainChatId, mainMessages[2], 2, mainMessages)!;
+    const fakeStClient = {
+      getChatMessages: vi.fn(async (_avatar: string, fileId: string) => {
+        const found = savedChats.get(fileId.replace(/\.jsonl$/i, ""));
+        if (!found) throw new Error("chat not found");
+        return found;
+      }),
+      saveChat: vi.fn(async (params: { chatFile: string; chat: any[] }) => {
+        savedChats.set(params.chatFile.replace(/\.jsonl$/i, ""), params.chat);
+      }),
+      getLatestDialogueRecord: vi.fn(async (avatar: string, fileId: string) => {
+        const msgs = savedChats.get(fileId.replace(/\.jsonl$/i, ""));
+        if (!msgs) throw new Error("not found");
+        for (let idx = msgs.length - 1; idx >= 0; idx -= 1) {
+          const rec = toDialogueRecord(avatar, fileId, msgs[idx], idx, msgs);
+          if (rec) return rec;
+        }
+        return null;
+      }),
+    };
+
+    const characterService = new CharacterService(fakeStClient as never);
+
+    // Retroactive fork at turn 1 (index 2) slices off index 3..4 without modifying mainChatId
+    const forked = await characterService.forkChatSession({
+      avatar: "204.png",
+      characterName: "204号房·三位一体",
+      sourceChatFile: mainChatId,
+      upToMessageId: turn1Record.messageId.slice(0, 10),
+      branchLabel: "路线B:测试/特殊*字符",
+    });
+
+    expect(forked.sliced).toBe(true);
+    expect(forked.messageCount).toBe(3);
+    expect(forked.branchChatFile).not.toMatch(/[:/*?"<>|]/);
+    expect(savedChats.get(mainChatId)).toHaveLength(5);
+    const savedBranch = savedChats.get(forked.branchChatFile)!;
+    expect(savedBranch).toHaveLength(3);
+    expect(savedBranch[0].chat_metadata.main_chat).toBe(mainChatId);
+    expect(savedBranch[0].chat_metadata.integrity).not.toBe("orig-uuid");
+
+    // Verify Telegram callback flow: opt:f:t:50 -> creates branch 1 -> fork:new:51 -> creates sibling branch 2 -> fork:src:51 -> switches back
+    let callbackHandler: ((ctx: any) => Promise<void>) | null = null;
+    const bot = {
+      command: vi.fn(),
+      on: vi.fn((event: string, handler: (ctx: any) => Promise<void>) => {
+        if (event === "callback_query:data") callbackHandler = handler;
+      }),
+    };
+
+    const activeState = {
+      accountId: "handle:default-user",
+      activeCharacterAvatar: "204.png",
+      activeCharacterName: "204号房·三位一体",
+      activeChatFile: mainChatId,
+      activeModelOverride: null,
+      compressionModelOverride: null,
+      currentModel: null,
+      updatedAt: "2026-12-07T06:10:00Z",
+    };
+
+    const turnStore = new Map<number, any>();
+    let nextId = 50;
+    turnStore.set(50, {
+      id: 50,
+      accountId: "handle:default-user",
+      channel: "telegram",
+      operation: "telegram_send_stream",
+      status: "completed",
+      revokedAt: null,
+      externalRefs: {
+        chatId: "888",
+        characterAvatar: "204.png",
+        characterName: "204号房·三位一体",
+        chatFile: mainChatId,
+        latestMessageId: turn1Record.messageId,
+        latestTurnId: "turn-1",
+        catOptions: extractCatOptions(SAMPLE_MEOWSSIAH_REPLY).options,
+      },
+    });
+
+    const replies: Array<{ text: string; options: any }> = [];
+    const sender = {
+      reply: vi.fn(async (_c: unknown, text: string, options?: any) => {
+        replies.push({ text, options });
+        return { message_id: 900 + replies.length };
+      }),
+      sendText: vi.fn(async (_c: unknown, _chat: number, text: string, options?: any) => {
+        replies.push({ text, options });
+        return { message_id: 950 + replies.length };
+      }),
+      editText: vi.fn(async () => undefined),
+      deleteMessage: vi.fn(async () => undefined),
+      isDegraded: vi.fn(() => false),
+      markRoundCompleted: vi.fn(),
+    };
+
+    const deps = {
+      accountConfigService: {
+        isTelegramUserAllowed: vi.fn(() => true),
+        linkTelegramIdentity: vi.fn(),
+        getPromptMode: vi.fn(() => "web"),
+      },
+      characterService,
+      sessionService: {
+        getActiveSession: vi.fn(() => activeState),
+        requireActiveSession: vi.fn(() => activeState),
+        setActiveSession: vi.fn((_acc: string, avatar: string, name: string, chatFile: string) => {
+          activeState.activeCharacterAvatar = avatar;
+          activeState.activeCharacterName = name;
+          activeState.activeChatFile = chatFile;
+        }),
+      },
+      stClient: fakeStClient,
+      generationRegistry: new GenerationRegistry(),
+      repositories: {
+        turnRepository: {
+          createTurnRecord: vi.fn((input: any) => {
+            nextId += 1;
+            turnStore.set(nextId, { id: nextId, ...input, revokedAt: null });
+            return nextId;
+          }),
+          getTurnRecordById: vi.fn((id: number) => turnStore.get(id) ?? null),
+        },
+      },
+    } as unknown as AppServices;
+
+    const botCtx = {
+      accountId: "handle:default-user",
+      config: { pageSize: 8, tgStreamHardChunkSize: 3200 },
+      sender,
+    } as unknown as BotInstanceContext;
+
+    registerHandlers(bot as never, deps, botCtx);
+
+    // 1. Tap 🌿 分支试玩 on turn 50
+    await callbackHandler!({
+      from: { id: 777 },
+      chat: { id: 888 },
+      callbackQuery: { id: "cb-f1", data: "opt:f:t:50", message: { message_id: 100 } },
+      answerCallbackQuery: vi.fn(async () => undefined),
+    });
+
+    const branch1File = activeState.activeChatFile;
+    expect(branch1File).not.toBe(mainChatId);
+    expect(replies.at(-1)?.text).toContain("已创建平行分支并自动切换");
+    expect(replies.at(-1)?.text).toContain("已回溯至 turn-1");
+    const card1Callbacks = replies.at(-1)?.options.replyMarkup.inline_keyboard.flatMap((r: any[]) => r.map((b) => b.callback_data));
+    expect(card1Callbacks).toContain("fork:new:51");
+    expect(card1Callbacks).toContain("fork:br:51");
+    expect(card1Callbacks).toContain("fork:src:51");
+
+    // 2. Wait 2ms so ms timestamp differs, then tap 🌿 回分叉点另开新线 (fork:new:51)
+    await new Promise((r) => setTimeout(r, 3));
+    await callbackHandler!({
+      from: { id: 777 },
+      chat: { id: 888 },
+      callbackQuery: { id: "cb-f2", data: "fork:new:51", message: { message_id: 901 } },
+      answerCallbackQuery: vi.fn(async () => undefined),
+    });
+    const branch2File = activeState.activeChatFile;
+    expect(branch2File).not.toBe(branch1File);
+    expect(branch2File).not.toBe(mainChatId);
+    expect(savedChats.get(branch2File)).toHaveLength(3);
+
+    // 3. Tap 📂 切到此分支 on Card 1 (fork:br:51) -> jumps straight back to Branch 1!
+    await callbackHandler!({
+      from: { id: 777 },
+      chat: { id: 888 },
+      callbackQuery: { id: "cb-f3", data: "fork:br:51", message: { message_id: 901 } },
+      answerCallbackQuery: vi.fn(async () => undefined),
+    });
+    expect(activeState.activeChatFile).toBe(branch1File);
+
+    // 4. Tap 📂 切回原存档 on Card 1 (fork:src:51) -> jumps back to untouched 5-message mainChatId!
+    await callbackHandler!({
+      from: { id: 777 },
+      chat: { id: 888 },
+      callbackQuery: { id: "cb-f4", data: "fork:src:51", message: { message_id: 901 } },
+      answerCallbackQuery: vi.fn(async () => undefined),
+    });
+    expect(activeState.activeChatFile).toBe(mainChatId);
   });
 });
