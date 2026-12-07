@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AppServices } from "../src/plugin/build-services";
 import { GenerationRegistry } from "../src/core/services/generation-registry";
-import { registerHandlers, type BotInstanceContext } from "../src/delivery/telegram/handlers";
+import { registerHandlers, renderRelayStatus, type BotInstanceContext } from "../src/delivery/telegram/handlers";
 import {
   decodeCatOptionCallback,
+  decodeCatOptionCopyCallback,
   extractCatOptions,
   formatOptionButtonLabel,
 } from "../src/delivery/telegram/cat-options";
@@ -136,11 +137,11 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
     expect(boldTexts).toContain("②");
     expect(boldTexts).toContain("③");
 
-    // Verify 3 single-row compact callback buttons (< 64 bytes each)
+    // Verify 3 option rows + 1 copy-to-edit row (< 64 bytes each)
     const rows = rendered.keyboard?.inline_keyboard ?? [];
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(4);
     const callbacks = rows.map((row) => (row[0] as { text: string; callback_data: string }).callback_data);
-    expect(callbacks).toEqual(["opt:t:88:0", "opt:t:88:1", "opt:t:88:2"]);
+    expect(callbacks).toEqual(["opt:t:88:0", "opt:t:88:1", "opt:t:88:2", "opt:e:t:88"]);
     for (const cb of callbacks) {
       expect(Buffer.byteLength(cb, "utf8")).toBeLessThanOrEqual(64);
     }
@@ -156,6 +157,12 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
       target: { kind: "msg", messageHash: "9f8e7d6c5b" },
       optionIndex: 2,
     });
+    expect(decodeCatOptionCopyCallback("opt:e:m:9f8e7d6c5b")).toEqual({
+      kind: "msg",
+      messageHash: "9f8e7d6c5b",
+    });
+    const selectedLabel = formatOptionButtonLabel(1, "🥰选择第二项测试", 24, true);
+    expect(selectedLabel).toBe("✅ ② 🥰选择第二项测试");
   });
 
   it("keeps the bottom Oracle panel intact across multi-chunk message splits", () => {
@@ -237,6 +244,7 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
       "opt:m:9f8e7d6c5b:0",
       "opt:m:9f8e7d6c5b:1",
       "opt:m:9f8e7d6c5b:2",
+      "opt:e:m:9f8e7d6c5b",
     ]);
 
     const lastRender = renderLastTurnRich({
@@ -252,7 +260,7 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
       assistantMessage: latestRecord,
       earlierTurn: null,
     });
-    expect(lastRender.keyboard?.inline_keyboard).toHaveLength(3);
+    expect(lastRender.keyboard?.inline_keyboard).toHaveLength(4);
 
     // Wire real handler callback_query:data and verify clicking opt:m:9f8e7d6c5b:1 sends full Option 2 prose
     let callbackHandler: ((ctx: any) => Promise<void>) | null = null;
@@ -347,6 +355,32 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
     registerHandlers(bot as never, deps, botCtx);
     expect(callbackHandler).not.toBeNull();
 
+    // Clicking copy-to-edit sends one-tap copyable `code` entities without starting generation
+    const copyAnswer = vi.fn(async () => undefined);
+    await callbackHandler!({
+      from: { id: 777 },
+      chat: { id: 888 },
+      callbackQuery: {
+        id: "cb-copy",
+        data: "opt:e:m:9f8e7d6c5b",
+        message: { message_id: 222 },
+      },
+      answerCallbackQuery: copyAnswer,
+      editMessageReplyMarkup: vi.fn(async () => undefined),
+    });
+    expect(copyAnswer).toHaveBeenCalledWith({ text: "已生成可一键复制的选项文本" });
+    expect(sendMessageStream).not.toHaveBeenCalled();
+    expect(sentReplies).toHaveLength(1);
+    const copyDraftReply = sentReplies[0]!;
+    expect(copyDraftReply.text).toContain("一键复制");
+    assertValidTelegramEntities(copyDraftReply.text, copyDraftReply.options.entities);
+    const codeSnippets = copyDraftReply.options.entities
+      .filter((e: { type: string }) => e.type === "code")
+      .map((e: { offset: number; length: number }) => copyDraftReply.text.slice(e.offset, e.offset + e.length));
+    const expectedOptions = extractCatOptions(SAMPLE_MEOWSSIAH_REPLY).options!;
+    expect(codeSnippets).toEqual(expectedOptions);
+    sentReplies.length = 0;
+
     const answerCallbackQuery = vi.fn(async () => undefined);
     const editMessageReplyMarkup = vi.fn(async () => undefined);
     await callbackHandler!({
@@ -355,7 +389,15 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
       callbackQuery: {
         id: "cb-1",
         data: "opt:m:9f8e7d6c5b:1",
-        message: { message_id: 222 },
+        message: {
+          message_id: 222,
+          reply_markup: {
+            inline_keyboard: [
+              ...(syncRender.keyboard?.inline_keyboard ?? []),
+              [{ text: "🔄 重生成", callback_data: "swipe:301:regen" }],
+            ],
+          },
+        },
       },
       answerCallbackQuery,
       editMessageReplyMarkup,
@@ -364,9 +406,13 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
     // Wait one tick for detached send run
     await new Promise((resolve) => setTimeout(resolve, 30));
 
-    const expectedOptions = extractCatOptions(SAMPLE_MEOWSSIAH_REPLY).options!;
     expect(answerCallbackQuery).toHaveBeenCalledWith({ text: "已选择回应 ②" });
-    expect(editMessageReplyMarkup).toHaveBeenCalled();
+    expect(editMessageReplyMarkup).toHaveBeenCalledTimes(1);
+    const updatedKeyboard = (editMessageReplyMarkup.mock.calls[0] as any[])?.[0]?.reply_markup?.inline_keyboard ?? [];
+    expect(updatedKeyboard[1]?.[0]?.text?.startsWith("✅ ②")).toBe(true);
+    expect(updatedKeyboard[0]?.[0]?.text?.startsWith("①")).toBe(true);
+    // Swipe row preserved beneath marked option rows
+    expect(updatedKeyboard.at(-1)?.[0]?.callback_data).toBe("swipe:301:regen");
     expect(resolveSendText).toBe(expectedOptions[1]);
     expect(sentReplies[0]?.text).toContain("🎯 已选择回应 ②");
     expect(sentReplies[0]?.text).toContain(expectedOptions[1]!);
@@ -388,5 +434,37 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
       text: "这个选项已不是最新一轮，请发送 /sync 获取最新选项",
     });
     expect(sendMessageStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("formats Unraid container relay status with live memory and uptime metrics", () => {
+    const text = renderRelayStatus(
+      {
+        online: true,
+        workerCount: 1,
+        lastSeenAt: "2026-12-07T06:45:00.000Z",
+        relayVersion: "1.4.6",
+        pageUrl: "/",
+        pageInstanceId: "inst-1",
+        settingsRev: "28f7051b",
+        pendingJobs: 0,
+        activeJobs: 0,
+        supportsCancel: true,
+        supportsJobProof: true,
+        cancellingJobs: 0,
+      },
+      {
+        configured: true,
+        reachable: true,
+        state: "running",
+        label: "sillytavern-relay",
+        pid: 15,
+        memoryBytes: 340 * 1024 * 1024,
+        uptimeSeconds: 2 * 3600 + 18 * 60,
+        message: null,
+      },
+    );
+    expect(text).toContain("Unraid 容器网页中继 (sillytavern-relay)：");
+    expect(text).toContain("中继版本：1.4.6");
+    expect(text).toContain("运行指标：内存 340 MiB · 已运行 2 小时 18 分");
   });
 });

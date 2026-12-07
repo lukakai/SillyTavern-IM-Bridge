@@ -17,10 +17,96 @@ export interface PromptMenuSection {
 
 function compactHeading(name: string): string {
   return name
-    .replace(/[━═─]{2,}/g, " ")
+    .replace(/[-—–━═─=~*＿]{2,}/g, " ")
     .replace(/[┏┣┗┳┻┫]/g, " ")
     .replace(/\s+/g, " ")
     .trim() || name.trim();
+}
+
+function extractDividerBannerTitle(name: string): string | null {
+  const match = name.match(/^\s*[-—–━═─=~*＿]{2,}\s*(.+?)\s*[-—–━═─=~*＿]{2,}\s*$/);
+  const title = match?.[1]?.trim() ?? "";
+  return title || null;
+}
+
+function isProtectedCorePromptName(name: string): boolean {
+  const text = name.trim();
+  return /(?:不要关|别关|勿关|禁止关闭)/.test(text) || /^\/?char$/i.test(text);
+}
+
+function decorateDividerGroupTitle(title: string, entries: GlobalPromptEntry[]): string {
+  if (/^[\p{Extended_Pictographic}]/u.test(title)) return title;
+  const iconByKeyword: Array<[RegExp, string]> = [
+    [/角色/, "😸"],
+    [/涩涩|色色|nsfw/i, "❤️"],
+    [/文风|写作|字数/, "📝"],
+    [/额外|扩展|进阶/, "⚙️"],
+    [/格式|标签|输出/, "📏"],
+  ];
+  for (const [pattern, icon] of iconByKeyword) {
+    if (pattern.test(title)) return `${icon} ${title}`;
+  }
+  for (const entry of entries) {
+    const leadingEmoji = entry.name.trim().match(/^([\p{Extended_Pictographic}])/u);
+    if (leadingEmoji) return `${leadingEmoji[1]} ${title}`;
+  }
+  return title;
+}
+
+function groupDividerBannerPrompts(prompts: GlobalPromptEntry[]): PromptMenuSection[] {
+  const hasNonEmptyDivider = prompts.some(
+    (prompt) => !prompt.empty && extractDividerBannerTitle(prompt.name) !== null,
+  );
+  if (!hasNonEmptyDivider) return [];
+
+  const rawGroups: Array<{ rawTitle: string; entries: GlobalPromptEntry[] }> = [];
+  const introEntries: GlobalPromptEntry[] = [];
+  const protectedEntries: GlobalPromptEntry[] = [];
+  let currentGroup: { rawTitle: string; entries: GlobalPromptEntry[] } | null = null;
+
+  for (const prompt of prompts) {
+    if (prompt.empty) continue;
+    const bannerTitle = extractDividerBannerTitle(prompt.name);
+    if (bannerTitle) {
+      currentGroup = { rawTitle: bannerTitle, entries: [] };
+      rawGroups.push(currentGroup);
+      continue;
+    }
+    if (!prompt.toggleable) continue;
+    if (isProtectedCorePromptName(prompt.name)) {
+      protectedEntries.push(prompt);
+      continue;
+    }
+    if (currentGroup) {
+      currentGroup.entries.push(prompt);
+    } else {
+      introEntries.push(prompt);
+    }
+  }
+
+  const sections: PromptMenuSection[] = [];
+  const featureGroups: PromptMenuGroup[] = rawGroups
+    .filter((group) => group.entries.length > 0)
+    .map((group) => ({
+      name: decorateDividerGroupTitle(group.rawTitle, group.entries),
+      entries: group.entries,
+    }));
+  if (featureGroups.length > 0) {
+    sections.push({ name: "常用模块", groups: featureGroups });
+  }
+
+  const baseGroups: PromptMenuGroup[] = [];
+  if (introEntries.length > 0) {
+    baseGroups.push({ name: "🧩 基础设定", entries: introEntries });
+  }
+  if (protectedEntries.length > 0) {
+    baseGroups.push({ name: "🔒 核心底层（勿关）", entries: protectedEntries });
+  }
+  if (baseGroups.length > 0) {
+    sections.push({ name: "基础与底层", groups: baseGroups });
+  }
+
+  return sections;
 }
 
 function displayName(name: string, limit = 160): string {
@@ -75,6 +161,9 @@ export function groupGlobalPrompts(
   const custom = groupPromptsFromLayout(prompts, layout);
   if (custom.length > 0) return custom;
 
+  const dividerGrouped = groupDividerBannerPrompts(prompts);
+  if (dividerGrouped.length > 0) return dividerGrouped;
+
   const sections: PromptMenuSection[] = [];
   let section: PromptMenuSection | null = null;
   let group: PromptMenuGroup | null = null;
@@ -109,7 +198,10 @@ function promptSections(snapshot: GlobalSettingsSnapshot): PromptMenuSection[] {
 }
 
 function hasCustomPromptLayout(snapshot: GlobalSettingsSnapshot): boolean {
-  return snapshot.promptLayout.length > 0 && groupPromptsFromLayout(snapshot.prompts, snapshot.promptLayout).length > 0;
+  if (snapshot.promptLayout.length > 0 && groupPromptsFromLayout(snapshot.prompts, snapshot.promptLayout).length > 0) {
+    return true;
+  }
+  return groupDividerBannerPrompts(snapshot.prompts).length > 0;
 }
 
 function activePresetProfile(snapshot: GlobalSettingsSnapshot): string | null {

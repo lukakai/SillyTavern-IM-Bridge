@@ -797,7 +797,7 @@ export class WebRelayService {
     if (!status.online) {
       throw new AppError(
         "WEB_RELAY_OFFLINE",
-        "网页完整模式中继未在线。请启动 Mac mini 的专用 SillyTavern 网页中继。",
+        "网页完整模式中继未在线。请发送 /relay status 检查状态，或发送 /relay restart 重启专用网页中继。",
         503,
       );
     }

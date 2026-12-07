@@ -66,9 +66,12 @@ import {
 import {
   createStoredCatOptions,
   decodeCatOptionCallback,
+  decodeCatOptionCopyCallback,
   decodeStoredCatOptions,
   extractCatOptions,
   formatOptionBadge,
+  renderCatOptionsCopyMessage,
+  renderCatOptionsKeyboard,
 } from "./cat-options";
 import {
   renderWorldBookChangePreview,
@@ -220,21 +223,61 @@ async function requireGlobalSettingsAdmin(
   return false;
 }
 
-function renderRelayStatus(relay: WebRelayStatus, supervisor: RelaySupervisorStatus | null): string {
+function describeRelayHostTitle(supervisor: RelaySupervisorStatus | null): string {
+  const label = supervisor?.label?.trim() ?? "";
+  if (!label) return "专用网页中继";
+  if (/^com\.|mac|darwin/i.test(label)) return `Mac mini 网页中继 (${label})`;
+  if (/sillytavern-relay|docker|unraid/i.test(label)) return `Unraid 容器网页中继 (${label})`;
+  return `专用网页中继 (${label})`;
+}
+
+function formatRelayMemory(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  }
+  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MiB`;
+}
+
+function formatRelayUptime(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const days = Math.floor(safe / 86_400);
+  const hours = Math.floor((safe % 86_400) / 3_600);
+  const minutes = Math.floor((safe % 3_600) / 60);
+  const seconds = safe % 60;
+  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (hours > 0) return `${hours} 小时 ${minutes} 分`;
+  if (minutes > 0) return `${minutes} 分 ${seconds} 秒`;
+  return `${seconds} 秒`;
+}
+
+export function renderRelayStatus(relay: WebRelayStatus, supervisor: RelaySupervisorStatus | null): string {
   const lines = [
-    "Mac mini 网页中继：",
+    `${describeRelayHostTitle(supervisor)}：`,
     `酒馆页面：${relay.online ? `🟢 在线（${relay.workerCount} 个页面）` : "⚪ 离线"}`,
     `中继版本：${relay.relayVersion ?? "未知"}`,
     `待处理任务：${relay.pendingJobs}，执行中：${relay.activeJobs}`,
   ];
   if (!supervisor) {
-    lines.push("远程控制器：未配置（仅可使用 /relay refresh，且页面必须在线）");
+    lines.push("中继控制器：未配置（仅可使用 /relay refresh，且页面必须在线）");
   } else if (!supervisor.configured) {
-    lines.push("远程控制器：未配置");
+    lines.push("中继控制器：未配置");
   } else if (!supervisor.reachable) {
-    lines.push(`远程控制器：🔴 不可达${supervisor.message ? `（${supervisor.message}）` : ""}`);
+    lines.push(`中继控制器：🔴 不可达${supervisor.message ? `（${supervisor.message}）` : ""}`);
   } else {
     lines.push(`无头浏览器服务：${supervisor.state === "running" ? "🟢 运行中" : supervisor.state === "stopped" ? "⚪ 已停止" : "🟡 状态未知"}${supervisor.pid ? `（PID ${supervisor.pid}）` : ""}`);
+    const metrics: string[] = [];
+    if (typeof supervisor.memoryBytes === "number" && Number.isFinite(supervisor.memoryBytes) && supervisor.memoryBytes > 0) {
+      metrics.push(`内存 ${formatRelayMemory(supervisor.memoryBytes)}`);
+    }
+    if (typeof supervisor.uptimeSeconds === "number" && Number.isFinite(supervisor.uptimeSeconds) && supervisor.uptimeSeconds >= 0) {
+      metrics.push(`已运行 ${formatRelayUptime(supervisor.uptimeSeconds)}`);
+    }
+    if (metrics.length > 0) {
+      lines.push(`运行指标：${metrics.join(" · ")}`);
+    }
+    if (supervisor.message && supervisor.state !== "running") {
+      lines.push(`备注：${supervisor.message}`);
+    }
   }
   lines.push("", "/relay refresh - 刷新酒馆页面", "/relay start|stop|restart - 控制无头浏览器服务");
   return lines.join("\n");
@@ -2000,7 +2043,7 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
     if (mode === "web" && !deps.webRelayService.getStatus(accountId).online) {
       await replyText(ctx, botCtx, [
         "网页中继当前离线，尚未切换模式。",
-        "请先在 Mac mini 的专用 SillyTavern 页面打开 IM Bridge 设置，点击“在此浏览器启用网页中继”，然后重试 /prompt web。",
+        "请发送 /relay status 查看状态或发送 /relay restart 重启无头中继，待中继上线后再重试 /prompt web。",
       ].join("\n"));
       return;
     }
@@ -3049,6 +3092,72 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       return;
     }
 
+    if (data.startsWith("opt:e:")) {
+      const copyTarget = decodeCatOptionCopyCallback(data);
+      const chatId = ctx.chat?.id;
+      if (!copyTarget || !chatId) {
+        await ctx.answerCallbackQuery({ text: "这个选项已经失效" });
+        return;
+      }
+
+      const active = deps.sessionService.getActiveSession(accountId);
+      let resolvedOptions: string[] | null = null;
+      if (copyTarget.kind === "turn") {
+        const turn = deps.repositories.turnRepository.getTurnRecordById(copyTarget.recordId);
+        if (
+          !turn
+          || turn.accountId !== accountId
+          || turn.channel !== "telegram"
+          || turn.revokedAt
+          || String(turn.externalRefs.chatId ?? "") !== String(chatId)
+        ) {
+          await ctx.answerCallbackQuery({ text: "这个选项已经失效" });
+          return;
+        }
+        resolvedOptions = decodeStoredCatOptions(turn.externalRefs.catOptions);
+        if (!resolvedOptions && active?.activeCharacterAvatar && active.activeChatFile && typeof deps.stClient?.getLatestDialogueRecord === "function") {
+          const liveLatest = await deps.stClient.getLatestDialogueRecord(
+            active.activeCharacterAvatar,
+            active.activeChatFile,
+          );
+          if (liveLatest && !liveLatest.isUser) {
+            resolvedOptions = extractCatOptions(liveLatest.text).options;
+          }
+        }
+      } else {
+        if (!active?.activeCharacterAvatar || !active.activeChatFile) {
+          await ctx.answerCallbackQuery({ text: "当前没有绑定会话，请先使用 /sync 或 /chars" });
+          return;
+        }
+        const liveLatest = await deps.stClient.getLatestDialogueRecord(
+          active.activeCharacterAvatar,
+          active.activeChatFile,
+        );
+        if (!liveLatest || liveLatest.isUser) {
+          await ctx.answerCallbackQuery({ text: "当前最后一轮不是可选择的角色回复，请发送 /last 查看" });
+          return;
+        }
+        if (copyTarget.kind === "msg" && !liveLatest.messageId.toLowerCase().startsWith(copyTarget.messageHash)) {
+          await ctx.answerCallbackQuery({ text: "这个选项已不是最新一轮，请发送 /sync 获取最新选项" });
+          return;
+        }
+        resolvedOptions = extractCatOptions(liveLatest.text).options;
+      }
+
+      if (!resolvedOptions || resolvedOptions.length === 0) {
+        await ctx.answerCallbackQuery({ text: "未找到可复制的行动选项，请发送 /sync 刷新" });
+        return;
+      }
+
+      const copyDraft = renderCatOptionsCopyMessage(resolvedOptions);
+      await ctx.answerCallbackQuery({ text: "已生成可一键复制的选项文本" });
+      await botCtx.sender.reply(ctx, copyDraft.text, {
+        entities: copyDraft.entities,
+        priority: "normal",
+      });
+      return;
+    }
+
     if (data.startsWith("opt:")) {
       const decoded = decodeCatOptionCallback(data);
       const chatId = ctx.chat?.id;
@@ -3072,7 +3181,9 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
       activeSwipeOperations.add(operationKey);
 
       try {
+        let resolvedOptions: string[] | null = null;
         let selectedText: string | null = null;
+        let matchedTurn: ReturnType<typeof deps.repositories.turnRepository.getTurnRecordById> = null;
         if (decoded.target.kind === "turn") {
           const turn = deps.repositories.turnRepository.getTurnRecordById(decoded.target.recordId);
           const latestTurn = getLatestTelegramTurn(
@@ -3094,9 +3205,17 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
             || latestTurn?.id !== turn.id
             || (expectedControlMsgId > 0 && callbackMessageId && expectedControlMsgId !== callbackMessageId)
           ) {
-            await ctx.answerCallbackQuery({ text: "这个选项已失效，请使用最新回复下方的选项" });
+            const priorSelected = typeof turn?.externalRefs.selectedCatOptionIndex === "number"
+              ? turn.externalRefs.selectedCatOptionIndex
+              : null;
+            await ctx.answerCallbackQuery({
+              text: priorSelected !== null
+                ? `该轮已选择回应 ${formatOptionBadge(priorSelected)}，请使用最新回复下方的选项`
+                : "这个选项已失效，请使用最新回复下方的选项",
+            });
             return;
           }
+          matchedTurn = turn;
 
           let liveLatest: Awaited<ReturnType<typeof deps.stClient.getLatestDialogueRecord>> = null;
           if (typeof deps.stClient?.getLatestDialogueRecord === "function") {
@@ -3111,9 +3230,9 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
             }
           }
 
-          const storedOptions = decodeStoredCatOptions(turn.externalRefs.catOptions)
+          resolvedOptions = decodeStoredCatOptions(turn.externalRefs.catOptions)
             ?? (liveLatest && !liveLatest.isUser ? extractCatOptions(liveLatest.text).options : null);
-          selectedText = storedOptions?.[decoded.optionIndex] ?? null;
+          selectedText = resolvedOptions?.[decoded.optionIndex] ?? null;
         } else {
           const liveLatest = await deps.stClient.getLatestDialogueRecord(
             active.activeCharacterAvatar,
@@ -3130,19 +3249,40 @@ export function registerHandlers(bot: Bot<BotContext>, deps: AppServices, botCtx
             await ctx.answerCallbackQuery({ text: "这个选项已不是最新一轮，请发送 /sync 获取最新选项" });
             return;
           }
-          const liveOptions = extractCatOptions(liveLatest.text).options;
-          selectedText = liveOptions?.[decoded.optionIndex] ?? null;
+          resolvedOptions = extractCatOptions(liveLatest.text).options;
+          selectedText = resolvedOptions?.[decoded.optionIndex] ?? null;
         }
 
-        if (!selectedText) {
+        if (!selectedText || !resolvedOptions) {
           await ctx.answerCallbackQuery({ text: "未找到对应的行动选项，请发送 /sync 刷新" });
           return;
+        }
+
+        if (matchedTurn && typeof deps.repositories.turnRepository.updateTurnExternalRefs === "function") {
+          deps.repositories.turnRepository.updateTurnExternalRefs(matchedTurn.id, {
+            ...matchedTurn.externalRefs,
+            selectedCatOptionIndex: decoded.optionIndex,
+          });
         }
 
         const badge = formatOptionBadge(decoded.optionIndex);
         await ctx.answerCallbackQuery({ text: `已选择回应 ${badge}` });
         try {
-          await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+          const markedCatKeyboard = renderCatOptionsKeyboard(resolvedOptions, decoded.target, {
+            selectedIndex: decoded.optionIndex,
+          });
+          const existingRows = (
+            (ctx.callbackQuery.message as {
+              reply_markup?: { inline_keyboard?: Array<Array<{ text: string; callback_data?: string }>> };
+            } | undefined)?.reply_markup?.inline_keyboard ?? []
+          ).filter((row) => !row.some((btn) => String(btn?.callback_data ?? "").startsWith("opt:")));
+          const nextInlineKeyboard = [
+            ...(markedCatKeyboard?.inline_keyboard ?? []),
+            ...existingRows,
+          ];
+          await ctx.editMessageReplyMarkup({
+            reply_markup: { inline_keyboard: nextInlineKeyboard as never },
+          });
         } catch {
           // Safe to ignore if Telegram cannot edit an older message's markup.
         }

@@ -127,14 +127,51 @@ export function formatOptionBadge(index: number): string {
  * Truncates by Unicode code points (`Array.from`) so surrogate-pair emojis (e.g. 🍓, 🥰, 😏)
  * are never sliced in half into invalid UTF-16 surrogates.
  */
-export function formatOptionButtonLabel(index: number, optionText: string, maxCodePoints = 24): string {
+export function formatOptionButtonLabel(
+  index: number,
+  optionText: string,
+  maxCodePoints = 24,
+  selected = false,
+): string {
   const badge = formatOptionBadge(index);
+  const prefix = selected ? `✅ ${badge}` : badge;
   const compact = optionText.replace(/\s+/g, " ").trim();
   const codePoints = Array.from(compact);
-  const preview = codePoints.length > maxCodePoints
-    ? `${codePoints.slice(0, maxCodePoints - 1).join("")}…`
+  const effectiveLimit = selected ? Math.max(8, maxCodePoints - 2) : maxCodePoints;
+  const preview = codePoints.length > effectiveLimit
+    ? `${codePoints.slice(0, effectiveLimit - 1).join("")}…`
     : compact;
-  return `${badge} ${preview}`;
+  return `${prefix} ${preview}`;
+}
+
+export function encodeCatOptionCopyCallback(target: CatOptionCallbackTarget): string {
+  if (target.kind === "turn") {
+    return `opt:e:t:${target.recordId}`;
+  }
+  if (target.kind === "msg") {
+    const cleanHash = target.messageHash.trim().slice(0, 12) || "tail";
+    return cleanHash === "tail" ? "opt:e:tail" : `opt:e:m:${cleanHash}`;
+  }
+  return "opt:e:tail";
+}
+
+export function decodeCatOptionCopyCallback(
+  data: string,
+): DecodedCatOptionCallback["target"] | null {
+  const turnMatch = data.match(/^opt:e:t:(\d+)$/);
+  if (turnMatch) {
+    const recordId = Number(turnMatch[1]);
+    if (!Number.isSafeInteger(recordId) || recordId <= 0) return null;
+    return { kind: "turn", recordId };
+  }
+  const msgMatch = data.match(/^opt:e:m:([a-f0-9]{6,16})$/i);
+  if (msgMatch) {
+    return { kind: "msg", messageHash: msgMatch[1].toLowerCase() };
+  }
+  if (data === "opt:e:tail") {
+    return { kind: "tail" };
+  }
+  return null;
 }
 
 export function encodeCatOptionCallback(target: CatOptionCallbackTarget, optionIndex: number): string {
@@ -179,18 +216,58 @@ export function decodeCatOptionCallback(data: string): DecodedCatOptionCallback 
   return null;
 }
 
+export interface RenderCatOptionsKeyboardOptions {
+  selectedIndex?: number | null;
+  includeCopyDraftButton?: boolean;
+}
+
 export function renderCatOptionsKeyboard(
   options: string[],
   target: CatOptionCallbackTarget,
+  keyboardOptions: RenderCatOptionsKeyboardOptions = {},
 ): InlineKeyboard | null {
   if (options.length === 0) return null;
+  const selectedIndex = typeof keyboardOptions.selectedIndex === "number"
+    ? keyboardOptions.selectedIndex
+    : null;
+  const includeCopy = keyboardOptions.includeCopyDraftButton !== false;
   const keyboard = new InlineKeyboard();
   options.forEach((optionText, index) => {
     keyboard
-      .text(formatOptionButtonLabel(index, optionText), encodeCatOptionCallback(target, index))
+      .text(
+        formatOptionButtonLabel(index, optionText, 24, selectedIndex === index),
+        encodeCatOptionCallback(target, index),
+      )
       .row();
   });
+  if (includeCopy) {
+    keyboard.text("✏️ 复制文本微调", encodeCatOptionCopyCallback(target)).row();
+  }
   return keyboard;
+}
+
+export function renderCatOptionsCopyMessage(options: string[]): {
+  text: string;
+  entities: Array<{ type: "bold" | "code"; offset: number; length: number }>;
+} {
+  const header = "✏️ 点按下方任意选项即可一键复制，粘贴到输入框微调后发送：";
+  let text = header;
+  const entities: Array<{ type: "bold" | "code"; offset: number; length: number }> = [
+    { type: "bold", offset: 0, length: header.length },
+  ];
+
+  options.forEach((rawOption, index) => {
+    const optionText = rawOption.trim();
+    if (!optionText) return;
+    text += "\n\n";
+    const badge = formatOptionBadge(index);
+    entities.push({ type: "bold", offset: text.length, length: badge.length });
+    text += `${badge} `;
+    entities.push({ type: "code", offset: text.length, length: optionText.length });
+    text += optionText;
+  });
+
+  return { text, entities };
 }
 
 export function createStoredCatOptions(rawText: string): string[] | null {

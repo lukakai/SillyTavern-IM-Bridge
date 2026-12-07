@@ -130,4 +130,42 @@ describe("Telegram global settings menus", () => {
     expect(bulk.text).toContain("全部禁用（2 项）");
     expect(bulk.keyboard.inline_keyboard.flat()).toContainEqual({ text: "✅ 确认全部禁用", callback_data: "gprompt:ba:0:0:0:0" });
   });
+
+  it("groups Meowssiah (小猫之神) divider-banner prompts into 1-click categories and isolates protected core prompts", () => {
+    const meowSnapshot: GlobalSettingsSnapshot = {
+      ...snapshot,
+      currentPreset: "Meowssiah-2.0.0",
+      promptLayout: [],
+      prompts: [
+        prompt("init", "（不要关）token重定义+初始化", true),
+        prompt("role", "用户角色", true),
+        prompt("char-open", "char", true),
+        prompt("div-role", "----角色控制----", true, { toggleable: false }),
+        prompt("calm", "😸情绪别太激烈", true),
+        prompt("alive", "😸活人感加强", true),
+        prompt("div-style", "----文风要求----", true, { toggleable: false }),
+        prompt("style-s", "📝文风（选一）丨s喵特调一", true),
+        prompt("word-count", "📝字数要求", true),
+        prompt("div-fmt", "----格式要求----", true, { toggleable: false }),
+        prompt("game-tag", "📏<game>标签（别关）", true),
+        prompt("cat-opt", "📏行动选项", true),
+        prompt("cat-sum", "📏小总结", true),
+        prompt("tail-lock", "【别关】", true),
+      ],
+    };
+
+    const grouped = groupGlobalPrompts(meowSnapshot.prompts);
+    expect(grouped.map(s => s.name)).toEqual(["常用模块", "基础与底层"]);
+    expect(grouped[0].groups.map(g => g.name)).toEqual(["😸 角色控制", "📝 文风要求", "📏 格式要求"]);
+    expect(grouped[0].groups[2].entries.map(e => e.identifier)).toEqual(["cat-opt", "cat-sum"]);
+    expect(grouped[1].groups.map(g => g.name)).toEqual(["🧩 基础设定", "🔒 核心底层（勿关）"]);
+    expect(grouped[1].groups[1].entries.map(e => e.identifier)).toEqual(["init", "char-open", "game-tag", "tail-lock"]);
+
+    const flatMenu = renderPromptSections(meowSnapshot, 0, 8);
+    expect(flatMenu.text).toContain("常用模块 · 😸 角色控制 (2/2)");
+    expect(flatMenu.text).toContain("常用模块 · 📝 文风要求 (2/2)");
+    expect(flatMenu.text).toContain("常用模块 · 📏 格式要求 (2/2)");
+    expect(flatMenu.text).toContain("基础与底层 · 🔒 核心底层（勿关） (4/4)");
+    expect(flatMenu.keyboard.inline_keyboard.flat()).toContainEqual({ text: "1", callback_data: "gprompt:group:0:0:0" });
+  });
 });
