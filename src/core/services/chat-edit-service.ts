@@ -680,15 +680,23 @@ export class ChatEditService {
         if (!analysis.user || typeof analysis.user.message.mes !== "string" || !analysis.user.message.mes.trim()) {
           throw new AppError("NO_REDO_MESSAGE", "当前会话尾部没有可重生成的用户消息。", 400);
         }
-        if (!analysis.assistant) {
+        const trailingAfterUser = originalChat.slice(analysis.user.index + 1);
+        const canHealDanglingUser = !analysis.assistant && trailingAfterUser.every(
+          (msg) => !msg.is_user && !msg.is_system && (typeof msg.mes !== "string" || !msg.mes.trim()),
+        );
+        if (!analysis.assistant && !canHealDanglingUser) {
           throw new AppError("NO_SWIPE_REPLY", "当前会话尾部没有可生成备选的角色回复。", 400);
         }
 
-        const current = normalizeAssistantSwipeState(analysis.assistant.message);
-        if (mode === "append" && current.swipes.length >= 20) {
-          throw new AppError("SWIPE_LIMIT", "当前回复已有 20 个备选，请先使用现有备选。", 400);
+        if (analysis.assistant) {
+          const current = normalizeAssistantSwipeState(analysis.assistant.message);
+          if (mode === "append" && current.swipes.length >= 20) {
+            throw new AppError("SWIPE_LIMIT", "当前回复已有 20 个备选，请先使用现有备选。", 400);
+          }
         }
-        const promptChat = originalChat.filter((_, index) => index !== analysis.assistant!.index);
+        const promptChat = analysis.assistant
+          ? originalChat.filter((_, index) => index !== analysis.assistant!.index)
+          : originalChat.slice(0, analysis.user.index + 1);
         const candidate = await this.conversationService.generateReplyCandidateStreamWithinLock({
           accountId: params.accountId,
           avatar: params.avatar,
@@ -709,11 +717,18 @@ export class ChatEditService {
         if (!sameBody(originalChat, latestChat)) {
           throw new GenerationUncertainError("聊天记录在生成期间被改动，未写入新的回复；请在酒馆中核对后重试");
         }
-        const latestAssistant = latestChat[analysis.assistant.index]!;
-        const swipe = mode === "append"
-          ? appendAssistantSwipe(latestAssistant, candidate.assistantMessage)
-          : replaceCurrentAssistantSwipe(latestAssistant, candidate.assistantMessage);
-        const updatedChat = latestChat.map((message, index) => index === analysis.assistant!.index ? swipe.message : message);
+        let swipe: AssistantSwipeState;
+        let updatedChat: ChatMessage[];
+        if (analysis.assistant) {
+          const latestAssistant = latestChat[analysis.assistant.index]!;
+          swipe = mode === "append"
+            ? appendAssistantSwipe(latestAssistant, candidate.assistantMessage)
+            : replaceCurrentAssistantSwipe(latestAssistant, candidate.assistantMessage);
+          updatedChat = latestChat.map((message, index) => index === analysis.assistant!.index ? swipe.message : message);
+        } else {
+          swipe = replaceCurrentAssistantSwipe(candidate.assistantMessage, candidate.assistantMessage);
+          updatedChat = [...latestChat.slice(0, analysis.user.index + 1), swipe.message];
+        }
 
         await this.stClient.saveChat({
           avatar: params.avatar,

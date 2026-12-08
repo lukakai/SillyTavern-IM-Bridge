@@ -709,7 +709,9 @@ export class ConversationService {
     ownedFrom: number,
   ): ChatMessage[] {
     const kept = current.slice(0, ownedFrom + 1);
-    if (operation === "regenerate") kept.push(structuredClone(backupChat[backupChat.length - 1]!));
+    if (operation === "regenerate" && ownedFrom < backupChat.length - 1) {
+      kept.push(structuredClone(backupChat[backupChat.length - 1]!));
+    }
     return kept;
   }
 

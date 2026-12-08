@@ -111,4 +111,33 @@ describe("ChatEditService Telegram edit and swipe flow", () => {
     expect(fixture.conversation.generateReplyCandidateStreamWithinLock).not.toHaveBeenCalled();
     expect(fixture.saveChat).not.toHaveBeenCalled();
   });
+
+  it("self-heals a dangling user message at the chat tail when generating a swipe or redo", async () => {
+    const danglingChat: ChatMessage[] = [
+      { chat_metadata: {} },
+      { name: "用户", is_user: true, mes: "悬挂消息", extra: { keep: true } },
+    ];
+    const candidate: ChatMessage = {
+      name: "角色",
+      is_user: false,
+      mes: "自愈生成的回复",
+      extra: { source: "healed" },
+    };
+    const fixture = service(danglingChat, candidate);
+
+    const result = await fixture.instance.appendLastReplySwipe(params);
+
+    expect(result).toMatchObject({
+      replyText: "自愈生成的回复",
+      swipeIndex: 0,
+      swipeCount: 1,
+    });
+    expect(fixture.getChat()).toHaveLength(3);
+    expect(fixture.getChat()[1]).toMatchObject({ mes: "悬挂消息", extra: { keep: true } });
+    expect(fixture.getChat()[2]).toMatchObject({
+      mes: "自愈生成的回复",
+      swipe_id: 0,
+      swipes: ["自愈生成的回复"],
+    });
+  });
 });

@@ -50,7 +50,10 @@ export class FakeSt {
   stopCalls = 0;
   generateCalls = 0;
   aborted = false;
-  script = { tokens: ["你", "好", "呀"], tickMs: 5, firstTokenDelayMs: 0 };
+  inPreStream = false;
+  script: { tokens: string[]; tickMs: number; firstTokenDelayMs: number; preStreamDelayMs?: number } = {
+    tokens: ["你", "好", "呀"], tickMs: 5, firstTokenDelayMs: 0,
+  };
   private counter = 0;
 
   constructor() { this.reloadCurrentChat(); }
@@ -82,7 +85,7 @@ export class FakeSt {
 
   stopGeneration(): boolean {
     this.stopCalls += 1;
-    if (this.streamingProcessor) {
+    if (this.streamingProcessor || this.inPreStream) {
       this.aborted = true;
       return true;
     }
@@ -120,8 +123,21 @@ export class FakeSt {
       const last = this.chat.at(-1);
       if (last && !last.is_user) this.chat.pop();
     }
-    this.streamingProcessor = {};
     this.aborted = false;
+    if ((this.script.preStreamDelayMs ?? 0) > 0) {
+      this.inPreStream = true;
+      this.stopButton.style.display = "block";
+      try {
+        await this.pause(this.script.preStreamDelayMs!);
+        if (this.aborted) {
+          throw new Error("The operation was aborted.");
+        }
+      } finally {
+        this.inPreStream = false;
+        this.stopButton.style.display = "none";
+      }
+    }
+    this.streamingProcessor = {};
     const date = `a${++this.counter}`;
     const message = {
       name: "角色", is_user: false, mes: "", send_date: date,

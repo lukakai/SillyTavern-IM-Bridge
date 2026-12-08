@@ -161,11 +161,19 @@ describe("verifyJobOwnership (regenerate)", () => {
     expect(verify(foreignExtra, proof)).toEqual({ ok: false, reason: "foreign_change" });
   });
 
-  it("cannot regenerate a chat that does not end with an assistant reply", () => {
+  it("cannot regenerate a chat that does not end with an assistant reply by deleting the user message", () => {
     const userTail = [header, greeting, q1];
     const proof = proofFor(userTail, [header, greeting], "regenerate");
     expect(verifyJobOwnership({ backup: userTail, current: [header, greeting], operation: "regenerate", jobId: JOB, proof }))
       .toEqual({ ok: false, reason: "shape" });
+  });
+
+  it("allows regenerate to answer a dangling user tail in place without touching the user message", () => {
+    const userTail = [header, greeting, q1];
+    const answered = [header, greeting, q1, owned({ ...a1, mes: "补齐的回答", send_date: "t8" })];
+    const proof = { ...proofFor(userTail, answered, "send"), ownedFrom: 2 };
+    expect(verifyJobOwnership({ backup: userTail, current: answered, operation: "regenerate", jobId: JOB, proof }))
+      .toEqual({ ok: true, state: "turn_complete", ownedFrom: 2, assistantIndex: 3 });
   });
 });
 

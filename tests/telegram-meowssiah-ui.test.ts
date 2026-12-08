@@ -676,4 +676,37 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
     });
     expect(activeState.activeChatFile).toBe(mainChatId);
   });
+
+  it("REGRESSION: ignores literal unclosed <options> mentions inside <think_nya~> without swallowing <game> prose", () => {
+    const rawWithThinkMention = [
+      "<think_nya~>",
+      "规划格式：最后需要输出 <options>（3个带emoji的多样化选项）和 <UpdateVariable>。",
+      "</think_nya~>",
+      "<game>",
+      "『2024年-10月19日-星期六–21,15-204号房客厅-温馨灯光』",
+      "",
+      "这里是完整的正文剧情，绝不能被思考块里的标签名吞掉。",
+      "</game>",
+      "<options>",
+      "<option>😏 真正选项一</option>",
+      "<option>🥰 真正选项二</option>",
+      "<option>🍓 真正选项三</option>",
+      "</options>",
+    ].join("\n");
+
+    const extracted = extractCatOptions(rawWithThinkMention);
+    expect(extracted.options).toEqual([
+      "😏 真正选项一",
+      "🥰 真正选项二",
+      "🍓 真正选项三",
+    ]);
+    expect(extracted.text).toContain("这里是完整的正文剧情，绝不能被思考块里的标签名吞掉。");
+    expect(extracted.text).toContain("<think_nya~>");
+
+    const rendered = renderTelegramResponse(rawWithThinkMention, null, { xuanxiangCallbackId: "365" });
+    expect(rendered.text).toContain("这里是完整的正文剧情，绝不能被思考块里的标签名吞掉。");
+    expect(rendered.text).toContain("① 😏 真正选项一");
+    expect(rendered.keyboard?.inline_keyboard).toHaveLength(4);
+    assertValidTelegramEntities(rendered.text, rendered.entities);
+  });
 });

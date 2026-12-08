@@ -283,5 +283,44 @@ describe.skipIf(!relayAvailable)("real web-relay.js against a simulated ST", () 
       expect(second.sim.stClient.saveChat).not.toHaveBeenCalled();
       expect(bodies(second.sim.st)).toEqual(["U:旧问题"]);
     });
+
+    it("REGRESSION: stopping regenerate before stream starts flushes ST's popped state and restores the original reply", async () => {
+      const { sim, candidate } = await withPriorExchange();
+      sim.st.script = { tokens: ["新", "回复"], tickMs: 5, firstTokenDelayMs: 0, preStreamDelayMs: 2_000 };
+      const controller = new AbortController();
+
+      const outcome = candidate(controller.signal).catch((error) => error);
+      await vi.waitFor(() => expect(sim.st.inPreStream).toBe(true), { timeout: 3_000 });
+      // ST has already popped `A:旧回复` from in-memory `chat`, while `store` on disk was not flushed by ST yet
+      expect(sim.st.chat).toHaveLength(1);
+      controller.abort();
+
+      expect(await outcome).toMatchObject({ code: "GENERATION_CANCELLED", kept: "none" });
+      expect(bodies(sim.st)).toEqual(["U:旧问题", "A:旧回复"]);
+      expect(sim.st.store[2]!.extra).toEqual({ keep: "me" });
+    });
+
+    it("self-heals a dangling user message tail via regenerate candidate without duplicating the user message", async () => {
+      const sim = await startSimulation();
+      sim.st.store = [
+        { chat_metadata: {} },
+        { name: "用户", is_user: true, mes: "悬挂的用户消息", send_date: "u-dangling", extra: { oracle: 1 } },
+      ];
+      await sim.st.reloadCurrentChat();
+      sim.st.script = { tokens: ["补", "齐", "回复"], tickMs: 2, firstTokenDelayMs: 0 };
+
+      const result = await sim.conversation.generateReplyCandidateStreamWithinLock({
+        accountId: sim.accountId,
+        avatar: "card.png",
+        characterName: "角色",
+        chatFile: "chat",
+        prefetchedChat: sim.st.store,
+      });
+
+      expect(result.assistantMessage.mes).toBe("补齐回复");
+      // Candidate mode leaves the underlying chat untouched for ChatEditService to commit cleanly
+      expect(bodies(sim.st)).toEqual(["U:悬挂的用户消息"]);
+      expect(sim.st.store[1]!.extra).toEqual({ oracle: 1 });
+    });
   });
 });

@@ -55,6 +55,15 @@ export function isBlankAssistant(message: ChatMessage | undefined): message is C
     && (typeof message!.mes !== "string" || message!.mes.trim().length === 0);
 }
 
+/** A non-empty user dialogue message (eligible to be answered in place by ST's `Generate("regenerate")`). */
+export function isUserDialogue(message: ChatMessage | undefined): message is ChatMessage {
+  return Boolean(message)
+    && Boolean(message!.is_user)
+    && !message!.is_system
+    && typeof message!.mes === "string"
+    && message!.mes.trim().length > 0;
+}
+
 /** `extra` key the relay writes on every message a job produced, set to that job's id. */
 export const JOB_OWNER_KEY = "imBridgeJob";
 
@@ -146,14 +155,25 @@ export function verifyJobOwnership(params: {
   }
 
   const ownedFrom = proof.ownedFrom;
-  const expectedFrom = params.operation === "send" ? backupBody.length : backupBody.length - 1;
+  const backupTail = backupBody[backupBody.length - 1];
+  const danglingUserRegenerate = params.operation === "regenerate" && isUserDialogue(backupTail);
+  const expectedFrom = (params.operation === "send" || danglingUserRegenerate)
+    ? backupBody.length
+    : backupBody.length - 1;
   // A regeneration in which ST left the previous reply untouched (same message object, same content) owns nothing:
   // the relay reports ownedFrom = baseline length. That is a no-op, never a new reply.
-  const untouchedRegeneration = params.operation === "regenerate" && ownedFrom === backupBody.length;
+  const untouchedRegeneration = params.operation === "regenerate"
+    && !danglingUserRegenerate
+    && ownedFrom === backupBody.length;
   if ((ownedFrom !== expectedFrom && !untouchedRegeneration) || ownedFrom < 0 || ownedFrom > currentBody.length) {
     return { ok: false, reason: "shape" };
   }
-  if (params.operation === "regenerate" && !isAssistantReply(backupBody[backupBody.length - 1])) {
+  if (
+    params.operation === "regenerate"
+    && !danglingUserRegenerate
+    && !isAssistantReply(backupTail)
+    && !isBlankAssistant(backupTail)
+  ) {
     return { ok: false, reason: "shape" };
   }
   for (let index = 0; index < ownedFrom; index += 1) {
@@ -184,6 +204,9 @@ export function verifyJobOwnership(params: {
 
   if (untouchedRegeneration) {
     return owned.length === 0 ? { ok: true, state: "unchanged", ownedFrom, assistantIndex: null } : { ok: false, reason: "shape" };
+  }
+  if (danglingUserRegenerate && owned.length === 0) {
+    return { ok: true, state: "unchanged", ownedFrom, assistantIndex: null };
   }
   if (owned.length === 1 && isBlankAssistant(owned[0])) return { ok: true, state: "blank_reply", ownedFrom, assistantIndex: null };
   if (owned.length === 0) return { ok: true, state: "assistant_removed", ownedFrom, assistantIndex: null };

@@ -92,17 +92,48 @@ function parseOptionsBlockBody(body: string): string[] {
 }
 
 /**
+ * Masks `<think>`, `<thinking>`, `<thought>`, `<think_nya~>`, `<report_nya~>`, and
+ * `<!-- begin_of_think -->` blocks (including unclosed trailing thinking blocks during streaming)
+ * so literal mentions like `"需要输出 <options>..."` inside model reasoning can never swallow `<game>` prose.
+ */
+function maskThinkingBlocks(rawText: string): { masked: string; restore: (text: string) => string } {
+  const stashed: string[] = [];
+  const stash = (fragment: string): string => {
+    const token = `\u0000CAT_THINK_${stashed.length}\u0000`;
+    stashed.push(fragment);
+    return token;
+  };
+
+  const masked = rawText
+    .replace(/<!--\s*begin_of_(?:Subtext_)?think\s*-->[\s\S]*?<!--\s*end_of_(?:Subtext_)?think\s*-->/gi, stash)
+    .replace(/<(?:think_nya|report_nya)(?:~|\b)[^>]*>[\s\S]*?<\/(?:think_nya|report_nya)~?\s*>/gi, stash)
+    .replace(/<(think|thinking|thought)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, stash)
+    .replace(/<(?:think_nya|report_nya|think|thinking|thought)(?:~|\b)[^>]*>[\s\S]*$/i, stash);
+
+  return {
+    masked,
+    restore: (text: string): string =>
+      text.replace(/\u0000CAT_THINK_(\d+)\u0000/g, (_full, idx) => stashed[Number(idx)] ?? ""),
+  };
+}
+
+/**
  * Extracts `<options><option>...</option></options>` blocks (such as Meowssiah / 小猫之神)
  * from an assistant reply, returning cleaned prose text and normalized full-text options.
  */
 export function extractCatOptions(rawText: string): CatOptionsExtraction {
-  const blockPattern = /<options\b[^>]*>([\s\S]*?)<\/options>/gi;
+  const { masked, restore } = maskThinkingBlocks(rawText);
+  // Match innermost `<options>...</options>` blocks only so an unclosed literal `<options>` mention in prose
+  // cannot bridge across story paragraphs into a later `<options>` block.
+  const blockPattern = /<options\b[^>]*>((?:(?!<options\b)[\s\S])*?)<\/options>/gi;
   const collected: string[] = [];
   let foundBlock = false;
 
-  const stripped = rawText.replace(blockPattern, (_match, body: string) => {
+  const strippedMasked = masked.replace(blockPattern, (fullMatch, body: string) => {
+    const parsed = parseOptionsBlockBody(body);
+    if (parsed.length === 0) return fullMatch;
     foundBlock = true;
-    collected.push(...parseOptionsBlockBody(body));
+    collected.push(...parsed);
     return "";
   });
 
@@ -110,7 +141,7 @@ export function extractCatOptions(rawText: string): CatOptionsExtraction {
     return { text: rawText, options: null };
   }
 
-  const normalized = stripped
+  const normalized = restore(strippedMasked)
     .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n")
     .trim();
   return {

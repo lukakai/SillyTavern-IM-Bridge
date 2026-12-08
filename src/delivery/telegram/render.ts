@@ -698,10 +698,6 @@ function resolveOptionCallbackTarget(options: TelegramResponseRenderOptions): Ca
 export function formatStreamingPreview(rawText: string): string {
   let text = rawText
     .replace(/\\(?=<!--|<\/?(?:content|game|branches|options|option|details|summary|comment|background|think|thinking|think_nya|report_nya|thought|os|xuanxiang)\b)/gi, "")
-    .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*?(?:<\/UpdateVariable(?:variable)?>|$)/gi, "")
-    .replace(/<status_current_variables\b[^>]*>[\s\S]*?(?:<\/status_current_variables>|$)/gi, "")
-    .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
-    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?(?:<\/(?:send_message|add_friend)>|$)/gi, "")
     .replace(/<!--\s*begin_of_(?:Subtext_)?think\s*-->[\s\S]*?<!--\s*end_of_(?:Subtext_)?think\s*-->/gi, "💭 已完成前置思考\n\n")
     .replace(/<(?:think_nya|report_nya)~?\b[^>]*>[\s\S]*?<\/(?:think_nya|report_nya)~?>/gi, "🐾 已完成小猫思考\n\n")
     .replace(/<(?:think|thinking)\b[^>]*>[\s\S]*?<\/(?:think|thinking)>/gi, "💭 已完成前置思考\n\n");
@@ -715,6 +711,12 @@ export function formatStreamingPreview(rawText: string): string {
     const header = isCat ? "🐾 小猫正在思考构思中…" : "💭 正在思考构思中…";
     return [prefix, header, tailPreview].filter(Boolean).join("\n\n").trim();
   }
+
+  text = text
+    .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*?(?:<\/UpdateVariable(?:variable)?>|$)/gi, "")
+    .replace(/<status_current_variables\b[^>]*>[\s\S]*?(?:<\/status_current_variables>|$)/gi, "")
+    .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
+    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?(?:<\/(?:send_message|add_friend)>|$)/gi, "");
 
   let hasTrailingPanel = false;
   const panelStart = text.search(/<(?:options|xuanxiang|branches|comment)\b|(?<!<details\b[^>]*>\s*)<summary\b/i);
@@ -761,13 +763,10 @@ export function renderTelegramResponse(
 
   let text = rawText
     .replace(/\\(?=<!--|<\/?(?:content|game|branches|options|option|details|summary|comment|background|think|thinking|think_nya|report_nya|thought|os|xuanxiang)\b)/gi, "")
-    .replace(/^\\(?=#{1,6}\s*(?:正文|content)\s*$)/gim, "")
-    .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*?<\/UpdateVariable(?:variable)?>/gi, "")
-    .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*$/gi, "")
-    .replace(/<status_current_variables\b[^>]*>[\s\S]*?<\/status_current_variables>/gi, "")
-    .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
-    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?<\/(?:send_message|add_friend)>/gi, "");
+    .replace(/^\\(?=#{1,6}\s*(?:正文|content)\s*$)/gim, "");
 
+  // Stash thinking blocks BEFORE stripping <UpdateVariable> / <options> / MVU tags so literal tag names
+  // discussed inside model reasoning (e.g. "需要输出 <options> 和 <UpdateVariable>") never swallow <game> prose.
   text = text.replace(
     /<!--\s*begin_of_(?:Subtext_)?think\s*-->([\s\S]*?)<!--\s*end_of_(?:Subtext_)?think\s*-->/gi,
     (_match, content: string) => {
@@ -791,7 +790,13 @@ export function renderTelegramResponse(
       return stashBlock({ type: blockType, body: cleaned });
     },
   );
-  text = text.replace(/<\/?(?:think|thinking|think_nya|report_nya)~?\b[^>]*>/gi, "");
+  text = text
+    .replace(/<\/?(?:think|thinking|think_nya|report_nya)~?\b[^>]*>/gi, "")
+    .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*?<\/UpdateVariable(?:variable)?>/gi, "")
+    .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*$/gi, "")
+    .replace(/<status_current_variables\b[^>]*>[\s\S]*?<\/status_current_variables>/gi, "")
+    .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
+    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?<\/(?:send_message|add_friend)>/gi, "");
 
   const xuanxiangExtraction = extractXuanxiang(text);
   text = xuanxiangExtraction.text;
