@@ -709,4 +709,98 @@ describe("Meowssiah (小猫之神) Telegram rich UI and interactive options", ()
     expect(rendered.keyboard?.inline_keyboard).toHaveLength(4);
     assertValidTelegramEntities(rendered.text, rendered.entities);
   });
+
+  it("adapts Ny-Gemini SogonSigon HTML frontend widgets, <small> 1️⃣-4️⃣ options, and tips into native Telegram cards", () => {
+    const nyGeminiReply = [
+      "『2024年-10月18日-星期五–18,46-204号房餐厅-室内』",
+      "",
+      "餐桌底下的气氛正微妙升温，桌上的手机屏幕忽然亮起。",
+      "",
+      "```html",
+      "<!DOCTYPE html>",
+      "<html lang=\"zh-CN\">",
+      "<head><style>.card { color: #fff; background: #18191c; }</style></head>",
+      "<body>",
+      "<div class=\"dashboard-card\">",
+      "  <div class=\"d-top\"><span>📱 餐桌桌面动态 · 18:48</span><span>● 水斗即将抵达</span></div>",
+      "  <div class=\"msg-box\">",
+      "    <div class=\"m-head\"><span>LINE · 伊理户水斗</span><span>刚刚</span></div>",
+      "    <div class=\"m-body\">我已经买好热可可往你们公寓走了，七点零五分到楼下。</div>",
+      "  </div>",
+      "  <div class=\"status-panel\">",
+      "    <div class=\"s-row\"><span>伊理户结女 (左脚掌)</span><span class=\"badge\">被安澜双脚夹住摩挲中</span></div>",
+      "  </div>",
+      "  <div class=\"d-foot\"><input type=\"text\" placeholder=\"回复...\" /><button onclick=\"sendQuick()\">发送</button></div>",
+      "</div>",
+      "<script>async function sendQuick(){ await STscript('/trigger'); }</script>",
+      "</body></html>",
+      "```",
+      "",
+      "结女急忙站起身准备上二楼拿书。",
+      "",
+      "<small>",
+      "请选择{{user}}的下一步行动：",
+      "1️⃣ 😏 走到结女身后托举起她去够顶层的书。",
+      "2️⃣ 😈 单手撑在书架上把她困在怀里，先帮她吹干头发。",
+      "3️⃣ 🤗 干脆利落地把书拿下来递给她，再规矩吹干湿发。",
+      "4️⃣ 🏃 拿了书就下楼去厨房陪真昼聊天。",
+      "",
+      "tips: 【来自便利店门口的伊理户水斗】：“奇怪，她怎么连个已读都没有？”",
+      "</small>",
+    ].join("\n");
+
+    const extracted = extractCatOptions(nyGeminiReply);
+    expect(extracted.options).toEqual([
+      "😏 走到结女身后托举起她去够顶层的书。",
+      "😈 单手撑在书架上把她困在怀里，先帮她吹干头发。",
+      "🤗 干脆利落地把书拿下来递给她，再规矩吹干湿发。",
+      "🏃 拿了书就下楼去厨房陪真昼聊天。",
+    ]);
+    expect(extracted.tips).toEqual([
+      "【来自便利店门口的伊理户水斗】：“奇怪，她怎么连个已读都没有？”",
+    ]);
+
+    // Non-option <small> note is never misclassified as options
+    expect(extractCatOptions("正文。<small>注：仅作说明。</small>").options).toBeNull();
+
+    const rendered = renderTelegramResponse(nyGeminiReply, null, { xuanxiangCallbackId: "401" });
+    expect(rendered.text).toContain("📍 2024年-10月18日-星期五–18,46-204号房餐厅-室内");
+    expect(rendered.text).toContain("📱 餐桌桌面动态 · 18:48 · ● 水斗即将抵达（点击展开）");
+    expect(rendered.text).toContain("LINE · 伊理户水斗 · 刚刚");
+    expect(rendered.text).toContain("伊理户结女 (左脚掌) · 被安澜双脚夹住摩挲中");
+    expect(rendered.text).toContain("💡 旁白小贴士（点击展开）");
+    expect(rendered.text).toContain("🎯 请选择行动回应");
+    expect(rendered.text).toContain("① 😏 走到结女身后托举起她去够顶层的书。");
+    expect(rendered.text).toContain("④ 🏃 拿了书就下楼去厨房陪真昼聊天。");
+    // No raw HTML/CSS/JS or dead button leakage
+    for (const forbidden of ["<!DOCTYPE", "<style>", "<script>", "STscript", "```html", "<small>", "</small>"]) {
+      expect(rendered.text).not.toContain(forbidden);
+    }
+    assertValidTelegramEntities(rendered.text, rendered.entities);
+
+    // 4 option rows + 1 action row ([copy-to-edit, fork-trial])
+    const rows = rendered.keyboard?.inline_keyboard ?? [];
+    expect(rows).toHaveLength(5);
+    const callbacks = rows.flatMap((row) => row.map((btn) => (btn as { callback_data: string }).callback_data));
+    expect(callbacks).toEqual([
+      "opt:t:401:0",
+      "opt:t:401:1",
+      "opt:t:401:2",
+      "opt:t:401:3",
+      "opt:e:t:401",
+      "opt:f:t:401",
+    ]);
+
+    // Streaming preview masks unfinished HTML blocks and <small> options cleanly
+    const streamingHtml = "手机屏幕亮起。\n```html\n<!DOCTYPE html>\n<style>.card{color:#fff;";
+    const previewHtml = formatStreamingPreview(streamingHtml);
+    expect(previewHtml).toContain("📱 正在生成互动界面卡片…");
+    expect(previewHtml).not.toContain("<!DOCTYPE");
+    expect(previewHtml).not.toContain(".card");
+
+    const streamingSmall = "结女转过头瞪了你一眼。\n<small>\n请选择下一步行动：\n1️⃣ 😏";
+    const previewSmall = formatStreamingPreview(streamingSmall);
+    expect(previewSmall).toContain("✨ 正在整理神谕手札与行动选项…");
+    expect(previewSmall).not.toContain("<small>");
+  });
 });

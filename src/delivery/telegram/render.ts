@@ -181,6 +181,9 @@ export function renderHistoryPage(characterName: string, chats: ChatSearchResult
 
 export function stripReplyMarkupForPreview(input: string): string {
   return input
+    .replace(/```(?:html|htm)?\s*\n[\s\S]*?(?:```|$)/gi, (match) =>
+      looksLikeHtmlWidget(match) ? " [互动卡片] " : match,
+    )
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<(?:think_nya|report_nya)~?\b[^>]*>[\s\S]*?<\/(?:think_nya|report_nya)~?>/gi, " ")
     .replace(/<(?:think|thinking)\b[^>]*>[\s\S]*?<\/(?:think|thinking)>/gi, " ")
@@ -188,7 +191,7 @@ export function stripReplyMarkupForPreview(input: string): string {
     .replace(/<status_current_variables\b[^>]*>[\s\S]*?<\/status_current_variables>/gi, " ")
     .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, " ")
     .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?<\/(?:send_message|add_friend)>/gi, " ")
-    .replace(/<(?:options|xuanxiang|branches|comment|summary|background)\b[^>]*>[\s\S]*?<\/(?:options|xuanxiang|branches|comment|summary|background)>/gi, " ")
+    .replace(/<(?:options|xuanxiang|branches|comment|summary|background|small)\b[^>]*>[\s\S]*?<\/(?:options|xuanxiang|branches|comment|summary|background|small)>/gi, " ")
     .replace(/<\/?(?:game|content|details|thought|os)\b[^>]*>/gi, " ")
     .trim();
 }
@@ -369,7 +372,61 @@ type InlineStashBlock =
   | { type: "report_nya"; body: string }
   | { type: "background"; body: string }
   | { type: "details"; title: string; body: string }
-  | { type: "inner_thought"; body: string };
+  | { type: "inner_thought"; body: string }
+  | { type: "html_widget"; title: string; body: string };
+
+function looksLikeHtmlWidget(source: string): boolean {
+  return /<!doctype\s+html|<html\b|<style\b[\s\S]*?<\/style>|<body\b|<div\b[^>]*class=/i.test(source);
+}
+
+/**
+ * Extracts readable text (messages, status rows, clues) from a fenced HTML/CSS/JS frontend widget
+ * (e.g. Ny-Gemini `⚜️自由创建前端`) so Telegram shows a clean collapsible card instead of raw code,
+ * while the full interactive HTML remains intact in SillyTavern's chat file.
+ */
+function extractHtmlWidgetCard(htmlSource: string): { title: string; body: string } | null {
+  if (!looksLikeHtmlWidget(htmlSource)) return null;
+
+  const stripped = htmlSource
+    .replace(/<!doctype\b[^>]*>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(?:head|style|script|svg|noscript|textarea)\b[^>]*>[\s\S]*?<\/(?:head|style|script|svg|noscript|textarea)>/gi, "")
+    .replace(/<input\b[^>]*\/?>/gi, "")
+    .replace(/<button\b[^>]*>\s*(?:发送|提交|确认|关闭|取消|Send|Submit|OK|×|✕|✖)\s*<\/button>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    // Keep inline label/value pairs (e.g. `<span>角色</span><span>状态</span>`) on the same line
+    .replace(/<\/span>\s*<span\b[^>]*>/gi, " · ")
+    .replace(/<\/(?:div|p|li|tr|h[1-6]|section|article|header|footer|aside|nav|blockquote|dt|dd|button)>/gi, "\n")
+    .replace(/<\/?[a-zA-Z][^>]*>/g, "");
+
+  const decoded = unescapeCatThoughtEntities(stripped.replace(/&nbsp;/gi, " "))
+    .replace(/\r\n?/g, "\n");
+
+  const lines: string[] = [];
+  for (const rawLine of decoded.split("\n")) {
+    const compact = rawLine.replace(/[ \t]+/g, " ").trim();
+    if (!compact) continue;
+    if (lines[lines.length - 1] === compact) continue;
+    lines.push(compact);
+  }
+
+  if (lines.length === 0) return null;
+
+  let title = "📱 互动界面内容";
+  let bodyLines = lines;
+  const firstLine = lines[0]!;
+  if (Array.from(firstLine).length <= 42 && lines.length > 1) {
+    title = firstLine;
+    bodyLines = lines.slice(1);
+  }
+  const hasLeadingEmoji = /^[\p{Extended_Pictographic}]/u.test(title);
+  const formattedTitle = hasLeadingEmoji ? title : `📱 ${title}`;
+
+  return {
+    title: formattedTitle,
+    body: bodyLines.join("\n").trim(),
+  };
+}
 
 function unescapeCatThoughtEntities(input: string): string {
   return input
@@ -716,10 +773,18 @@ export function formatStreamingPreview(rawText: string): string {
     .replace(/<UpdateVariable(?:variable)?\b[^>]*>[\s\S]*?(?:<\/UpdateVariable(?:variable)?>|$)/gi, "")
     .replace(/<status_current_variables\b[^>]*>[\s\S]*?(?:<\/status_current_variables>|$)/gi, "")
     .replace(/<StatusPlaceHolderImpl\s*\/?>/gi, "")
-    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?(?:<\/(?:send_message|add_friend)>|$)/gi, "");
+    .replace(/<(?:send_message|add_friend)\b[^>]*>[\s\S]*?(?:<\/(?:send_message|add_friend)>|$)/gi, "")
+    .replace(/```(?:html|htm)?\s*\n([\s\S]*?)```/gi, (fullMatch, body: string) =>
+      looksLikeHtmlWidget(body) ? "\n\n📱 已生成互动界面卡片（完成后自动整理）\n\n" : fullMatch,
+    )
+    .replace(/```(?:html|htm)?\s*\n([\s\S]*)$/i, (fullMatch, body: string) =>
+      looksLikeHtmlWidget(body) || /^```(?:html|htm)\b/i.test(fullMatch)
+        ? "\n\n📱 正在生成互动界面卡片…"
+        : fullMatch,
+    );
 
   let hasTrailingPanel = false;
-  const panelStart = text.search(/<(?:options|xuanxiang|branches|comment)\b|(?<!<details\b[^>]*>\s*)<summary\b/i);
+  const panelStart = text.search(/<(?:options|xuanxiang|branches|comment|small)\b|(?<!<details\b[^>]*>\s*)<summary\b/i);
   if (panelStart >= 0) {
     text = text.slice(0, panelStart);
     hasTrailingPanel = true;
@@ -826,6 +891,16 @@ export function renderTelegramResponse(
     }
   }
 
+  // Inline interactive HTML frontend widgets (e.g. Ny-Gemini `⚜️自由创建前端`) -> clean collapsible text card
+  text = text.replace(
+    /```(?:html|htm)?\s*\n([\s\S]*?)```/gi,
+    (fullMatch, htmlBody: string) => {
+      const card = extractHtmlWidgetCard(htmlBody);
+      if (!card) return fullMatch;
+      return stashBlock({ type: "html_widget", title: card.title, body: card.body });
+    },
+  );
+
   // Inline background / details / thought blocks
   text = text.replace(
     /<background\b[^>]*>([\s\S]*?)<\/background>/gi,
@@ -850,10 +925,11 @@ export function renderTelegramResponse(
     },
   );
 
-  // Bottom panel blocks: <options>, <comment>, standalone <summary>
+  // Bottom panel blocks: <options> / <small> options, <comment>, standalone <summary>
   const catOptionsExtraction = extractCatOptions(text);
   text = catOptionsExtraction.text;
   const catOptions = catOptionsExtraction.options;
+  const optionTips = catOptionsExtraction.tips ?? [];
 
   const comments: string[] = [];
   text = text.replace(/<comment\b[^>]*>([\s\S]*?)<\/comment>/gi, (_match, content: string) => {
@@ -914,6 +990,10 @@ export function renderTelegramResponse(
           block.body,
           block.body.length > 140 ? "expandable_blockquote" : "blockquote",
         );
+      } else if (block.type === "html_widget") {
+        proseBuilder.appendWithEntity(`${block.title}（点击展开）`, "bold");
+        proseBuilder.append("\n");
+        proseBuilder.appendWithEntity(block.body, "expandable_blockquote");
       }
     }
     cursor = tokenIndex + tokenMatch[0].length;
@@ -923,7 +1003,11 @@ export function renderTelegramResponse(
   const builtProse = proseBuilder.build(true);
 
   const mvuBody = mvuStatus ? renderMvuStatus(mvuStatus) : "";
-  const hasFooterPanel = comments.length > 0 || summaries.length > 0 || Boolean(mvuBody) || Boolean(catOptions?.length);
+  const hasFooterPanel = comments.length > 0
+    || optionTips.length > 0
+    || summaries.length > 0
+    || Boolean(mvuBody)
+    || Boolean(catOptions?.length);
 
   const finalBuilder = new RichTextBuilder();
   finalBuilder.appendRendered(builtProse);
@@ -940,6 +1024,13 @@ export function renderTelegramResponse(
       finalBuilder.appendWithEntity("🐾 小猫悄悄话（点击展开）", "bold");
       finalBuilder.append("\n");
       finalBuilder.appendWithEntity(comments.join("\n\n"), "expandable_blockquote");
+    }
+
+    if (optionTips.length > 0) {
+      finalBuilder.ensureParagraphBreak();
+      finalBuilder.appendWithEntity("💡 旁白小贴士（点击展开）", "bold");
+      finalBuilder.append("\n");
+      finalBuilder.appendWithEntity(optionTips.join("\n\n"), "expandable_blockquote");
     }
 
     if (summaries.length > 0) {

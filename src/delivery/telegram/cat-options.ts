@@ -34,6 +34,7 @@ export interface DecodedCatOptionCallback {
 export interface CatOptionsExtraction {
   text: string;
   options: string[] | null;
+  tips?: string[];
 }
 
 function decodeBasicHtmlEntities(input: string): string {
@@ -117,9 +118,60 @@ function maskThinkingBlocks(rawText: string): { masked: string; restore: (text: 
   };
 }
 
+function parseSmallOptionsBlock(body: string): { options: string[]; tips: string[] } | null {
+  const cleaned = cleanHtmlFragment(body);
+  if (!cleaned) return null;
+
+  const tips: string[] = [];
+  let mainSection = cleaned;
+  const tipsMatch = mainSection.match(/(?:^|\n)\s*(?:tips?|提示)\s*[:：]\s*([\s\S]*)$/i);
+  if (tipsMatch && typeof tipsMatch.index === "number") {
+    let tipBody = (tipsMatch[1] ?? "").trim();
+    // Unwrap JSON-like `["..."]` wrapper occasionally emitted by prompt templates
+    const bracketQuoted = tipBody.match(/^\[\s*["“”']([\s\S]*?)["“”']\s*\]$/);
+    if (bracketQuoted) {
+      tipBody = bracketQuoted[1].trim();
+    }
+    if (tipBody) {
+      tips.push(tipBody);
+    }
+    mainSection = mainSection.slice(0, tipsMatch.index).trim();
+  }
+
+  const lines = mainSection.split("\n");
+  // Require keycap digits (1️⃣..9️⃣/🔟), circled digits (①..⑫), or standard numbered items (1. / 1、 / 1))
+  const itemStartPattern = /^(?:(?:[1-9]\uFE0F?\u20E3|🔟)|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫]|\d{1,2}[.)、])\s*(.*)$/;
+  const options: string[] = [];
+  let current: string | null = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const itemMatch = line.match(itemStartPattern);
+    if (itemMatch) {
+      if (current) {
+        options.push(current.slice(0, MAX_OPTION_LENGTH));
+      }
+      current = (itemMatch[1] ?? "").trim();
+    } else if (current !== null) {
+      current = current ? `${current}\n${line}` : line;
+    }
+  }
+  if (current) {
+    options.push(current.slice(0, MAX_OPTION_LENGTH));
+  }
+
+  const validOptions = options.map((entry) => entry.trim()).filter(Boolean).slice(0, MAX_OPTIONS_COUNT);
+  if (validOptions.length < 2) {
+    return null;
+  }
+  return { options: validOptions, tips };
+}
+
 /**
  * Extracts `<options><option>...</option></options>` blocks (such as Meowssiah / 小猫之神)
- * from an assistant reply, returning cleaned prose text and normalized full-text options.
+ * as well as `<small>1️⃣ ... 4️⃣ ... tips: ...</small>` action option blocks (such as Ny-Gemini / SogonSigon)
+ * from an assistant reply, returning cleaned prose text, normalized full-text options, and optional tips.
  */
 export function extractCatOptions(rawText: string): CatOptionsExtraction {
   const { masked, restore } = maskThinkingBlocks(rawText);
@@ -127,15 +179,28 @@ export function extractCatOptions(rawText: string): CatOptionsExtraction {
   // cannot bridge across story paragraphs into a later `<options>` block.
   const blockPattern = /<options\b[^>]*>((?:(?!<options\b)[\s\S])*?)<\/options>/gi;
   const collected: string[] = [];
+  const collectedTips: string[] = [];
   let foundBlock = false;
 
-  const strippedMasked = masked.replace(blockPattern, (fullMatch, body: string) => {
+  let strippedMasked = masked.replace(blockPattern, (fullMatch, body: string) => {
     const parsed = parseOptionsBlockBody(body);
     if (parsed.length === 0) return fullMatch;
     foundBlock = true;
     collected.push(...parsed);
     return "";
   });
+
+  if (!foundBlock) {
+    const smallPattern = /<small\b[^>]*>((?:(?!<small\b)[\s\S])*?)<\/small>/gi;
+    strippedMasked = strippedMasked.replace(smallPattern, (fullMatch, body: string) => {
+      const parsed = parseSmallOptionsBlock(body);
+      if (!parsed) return fullMatch;
+      foundBlock = true;
+      collected.push(...parsed.options);
+      collectedTips.push(...parsed.tips);
+      return "";
+    });
+  }
 
   if (!foundBlock || collected.length === 0) {
     return { text: rawText, options: null };
@@ -147,6 +212,7 @@ export function extractCatOptions(rawText: string): CatOptionsExtraction {
   return {
     text: normalized,
     options: collected.slice(0, MAX_OPTIONS_COUNT),
+    ...(collectedTips.length > 0 ? { tips: collectedTips } : {}),
   };
 }
 
